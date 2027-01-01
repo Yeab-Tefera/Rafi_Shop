@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 const ruby = Color(0xffc61018);
 const ink = Color(0xff0e0605);
 const cream = Color(0xfffcedd8);
 const gold = Color(0xffe9b979);
 bool supabaseConfigured = false;
+const telegramBotUrl = String.fromEnvironment('TELEGRAM_BOT_URL');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -77,14 +79,26 @@ class _ShopShellState extends State<ShopShell> {
   Future<void> _refreshAdmin() async {
     if (db?.auth.currentUser == null) return;
     try {
-      final role = await db!.from('user_roles').select('role').eq('user_id', db!.auth.currentUser!.id).eq('role', 'admin').maybeSingle();
+      final role = await db!
+          .from('user_roles')
+          .select('role')
+          .eq('user_id', db!.auth.currentUser!.id)
+          .eq('role', 'admin')
+          .maybeSingle();
       if (mounted) setState(() => isAdmin = role != null);
     } catch (_) {}
   }
 
   @override
   Widget build(BuildContext context) {
-    final pages = [home(), catalog(), cartPage(), orders(), account(), if (isAdmin) adminPage()];
+    final pages = [
+      home(),
+      catalog(),
+      cartPage(),
+      orders(),
+      account(),
+      if (isAdmin) adminPage(),
+    ];
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -98,6 +112,11 @@ class _ShopShellState extends State<ShopShell> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Notifications',
+            onPressed: _notificationInbox,
+            icon: const Icon(Icons.notifications_outlined),
+          ),
           IconButton(
             onPressed: () => setState(() => tab = 3),
             icon: const Icon(Icons.person_outline),
@@ -546,7 +565,9 @@ class _ShopShellState extends State<ShopShell> {
     return FutureBuilder<List<Map<String, dynamic>>>(
       future: db!
           .from('orders')
-          .select('id,order_number,status,payment_state,total_birr,created_at')
+          .select(
+            'id,order_number,status,payment_state,total_birr,created_at,current_revision,deposit_required,deposit_amount_birr',
+          )
           .order('created_at', ascending: false),
       builder: (c, s) {
         if (s.connectionState == ConnectionState.waiting) {
@@ -576,6 +597,7 @@ class _ShopShellState extends State<ShopShell> {
                       'Order: ${o['status']}  ·  Payment: ${o['payment_state']}',
                     ),
                     trailing: Text('${o['total_birr']} birr'),
+                    onTap: () => _orderDetails(o),
                   ),
                 ),
               )
@@ -583,6 +605,357 @@ class _ShopShellState extends State<ShopShell> {
         );
       },
     );
+  }
+
+  Future<void> _orderDetails(Map<String, dynamic> order) async {
+    final orderId = order['id'] as String;
+    final revisionNo = order['current_revision'] as int? ?? 0;
+    Map<String, dynamic>? revision;
+    if (revisionNo > 0) {
+      revision = await db!
+          .from('order_revisions')
+          .select(
+            'reason,proposed_items,proposed_total_birr,status,revision_no',
+          )
+          .eq('order_id', orderId)
+          .eq('revision_no', revisionNo)
+          .maybeSingle();
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Order #${order['order_number']}'),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Order status: ${order['status']}'),
+                Text('Payment status: ${order['payment_state']}'),
+                Text(
+                  'Total: ${revision?['proposed_total_birr'] ?? order['total_birr']} birr',
+                ),
+                if (revision != null) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Rafi proposed updated terms',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  Text(revision['reason'] as String),
+                  Text(
+                    'Revision ${revision['revision_no']} · ${revision['status']}',
+                  ),
+                  if (revision['status'] == 'pending')
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        FilledButton(
+                          onPressed: () async {
+                            Navigator.pop(ctx);
+                            await _respondToRevision(orderId, revisionNo, true);
+                          },
+                          child: const Text('Accept'),
+                        ),
+                        OutlinedButton(
+                          onPressed: () async {
+                            Navigator.pop(ctx);
+                            await _respondToRevision(
+                              orderId,
+                              revisionNo,
+                              false,
+                            );
+                          },
+                          child: const Text('Decline'),
+                        ),
+                      ],
+                    ),
+                ],
+                if (order['payment_state'] == 'awaiting_payment' ||
+                    order['payment_state'] == 'not_found') ...[
+                  const SizedBox(height: 16),
+                  FilledButton.tonalIcon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _submitDeposit(orderId);
+                    },
+                    icon: const Icon(Icons.payments_outlined),
+                    label: const Text('Submit deposit details'),
+                  ),
+                ],
+                if (order['payment_state'] == 'verified' &&
+                    ['pending', 'confirmed'].contains(order['status'])) ...[
+                  const SizedBox(height: 8),
+                  TextButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _requestRefund(orderId);
+                    },
+                    icon: const Icon(Icons.undo),
+                    label: const Text('Cancel and request refund'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _respondToRevision(
+    String orderId,
+    int revision,
+    bool accept,
+  ) async {
+    try {
+      await db!.rpc(
+        'accept_current_revision',
+        params: {
+          'p_order': orderId,
+          'p_revision': revision,
+          'p_accept': accept,
+        },
+      );
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not record your decision: $e')),
+        );
+    }
+  }
+
+  Future<void> _submitDeposit(String orderId) async {
+    final reference = TextEditingController();
+    var method = 'telebirr';
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Submit deposit details'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: method,
+                decoration: const InputDecoration(labelText: 'Payment method'),
+                items: const [
+                  DropdownMenuItem(value: 'telebirr', child: Text('Telebirr')),
+                  DropdownMenuItem(value: 'cbe', child: Text('CBE')),
+                  DropdownMenuItem(value: 'other', child: Text('Other')),
+                ],
+                onChanged: (v) => refresh(() => method = v ?? method),
+              ),
+              TextField(
+                controller: reference,
+                decoration: const InputDecoration(
+                  labelText: 'Transaction reference',
+                  hintText: 'Enter the reference from your receipt',
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.only(top: 12),
+                child: Text(
+                  'Rafi will verify this payment manually. Submitting a reference does not mark it paid.',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Back'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (reference.text.trim().isEmpty) return;
+                try {
+                  await db!.rpc(
+                    'submit_deposit',
+                    params: {
+                      'p_order': orderId,
+                      'p_method': method,
+                      'p_reference': reference.text.trim(),
+                      'p_evidence_path': null,
+                    },
+                  );
+                  if (!ctx.mounted) return;
+                  Navigator.pop(ctx);
+                  if (mounted) setState(() {});
+                } catch (e) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(
+                        content: Text('Could not submit payment details: $e'),
+                      ),
+                    );
+                }
+              },
+              child: const Text('Submit for review'),
+            ),
+          ],
+        ),
+      ),
+    );
+    reference.dispose();
+  }
+
+  Future<void> _requestRefund(String orderId) async {
+    final reason = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cancel order?'),
+        content: TextField(
+          controller: reason,
+          decoration: const InputDecoration(labelText: 'Reason (optional)'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              try {
+                await db!.rpc(
+                  'request_customer_refund',
+                  params: {'p_order': orderId, 'p_reason': reason.text.trim()},
+                );
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                if (mounted) setState(() {});
+              } catch (e) {
+                if (ctx.mounted)
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(
+                      content: Text('Could not request cancellation: $e'),
+                    ),
+                  );
+              }
+            },
+            child: const Text('Request refund'),
+          ),
+        ],
+      ),
+    );
+    reason.dispose();
+  }
+
+  Future<void> _notificationInbox() async {
+    if (db?.auth.currentUser == null) {
+      await authDialog();
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Notifications'),
+        content: SizedBox(
+          width: 440,
+          height: 420,
+          child: FutureBuilder<List<Map<String, dynamic>>>(
+            future: db!
+                .from('notifications')
+                .select('id,kind,title,body,target,read_at,created_at')
+                .order('created_at', ascending: false)
+                .limit(50),
+            builder: (ctx, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting)
+                return const Center(child: CircularProgressIndicator());
+              if (snapshot.hasError)
+                return const Center(
+                  child: Text('Notifications are unavailable right now.'),
+                );
+              final rows = snapshot.data ?? [];
+              if (rows.isEmpty)
+                return const Center(child: Text('You’re all caught up.'));
+              return ListView.builder(
+                itemCount: rows.length,
+                itemBuilder: (ctx, index) {
+                  final n = rows[index];
+                  final unread = n['read_at'] == null;
+                  return ListTile(
+                    leading: Icon(
+                      unread
+                          ? Icons.notifications_active_outlined
+                          : Icons.notifications_none,
+                      color: unread ? ruby : null,
+                    ),
+                    title: Text(
+                      n['title'] as String,
+                      style: TextStyle(
+                        fontWeight: unread
+                            ? FontWeight.bold
+                            : FontWeight.normal,
+                      ),
+                    ),
+                    subtitle: Text(n['body'] as String),
+                    onTap: () async {
+                      if (unread)
+                        await db!
+                            .from('notifications')
+                            .update({
+                              'read_at': DateTime.now()
+                                  .toUtc()
+                                  .toIso8601String(),
+                            })
+                            .eq('id', n['id']);
+                      if (!ctx.mounted) return;
+                      Navigator.pop(ctx);
+                      if (n['target'] != null && mounted)
+                        setState(() => tab = 3);
+                    },
+                  );
+                },
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _verifyPhoneWithTelegram() async {
+    try {
+      final token =
+          await db!.rpc('create_phone_verification_challenge') as String;
+      final base = Uri.parse(telegramBotUrl);
+      final link = base.replace(
+        queryParameters: {...base.queryParameters, 'start': token},
+      );
+      final opened = await launchUrl(
+        link,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not open Telegram on this device.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not start phone verification: $e')),
+        );
+    }
   }
 
   Widget account() => ListView(
@@ -604,11 +977,73 @@ class _ShopShellState extends State<ShopShell> {
       ] else ...[
         ListTile(
           leading: const CircleAvatar(child: Icon(Icons.person)),
-          title: Text(db!.auth.currentUser!.email ?? 'Signed in'),
-          subtitle: const Text('Customer account'),
+          title: Text(db!.auth.currentUser!.phone ?? 'Customer account'),
+          subtitle: const Text('Phone account · PIN sign-in'),
         ),
-            OutlinedButton(
-              onPressed: () async { await db!.auth.signOut(); if(mounted)setState((){isAdmin=false;tab=0;}); },
+        FutureBuilder<Map<String, dynamic>?>(
+          future: db!
+              .from('profiles')
+              .select('name,language,phone_verified,promo_opt_in')
+              .eq('id', db!.auth.currentUser!.id)
+              .maybeSingle(),
+          builder: (context, snapshot) {
+            final profile = snapshot.data;
+            if (profile == null) return const SizedBox.shrink();
+            return Column(
+              children: [
+                ListTile(
+                  title: Text(profile['name'] as String),
+                  subtitle: Text(
+                    profile['phone_verified'] == true ? 'Phone verified' : 'Phone not verified · Rafi can confirm during the order call',
+                  ),
+                ),
+                if (telegramBotUrl.isNotEmpty &&
+                    profile['phone_verified'] != true)
+                  OutlinedButton.icon(
+                    onPressed: _verifyPhoneWithTelegram,
+                    icon: const Icon(Icons.telegram),
+                    label: const Text('Verify with Telegram'),
+                  ),
+                SwitchListTile(
+                  title: const Text('Promotional notifications'),
+                  subtitle: const Text(
+                    'Essential order updates always stay on.',
+                  ),
+                  value: profile['promo_opt_in'] as bool? ?? true,
+                  onChanged: (value) async {
+                    try {
+                      await db!.rpc(
+                        'update_my_profile',
+                        params: {
+                          'p_name': profile['name'],
+                          'p_language': profile['language'],
+                          'p_promo_opt_in': value,
+                        },
+                      );
+                      if (mounted) setState(() {});
+                    } catch (e) {
+                      if (mounted)
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('Could not save preference: $e'),
+                          ),
+                        );
+                    }
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+        OutlinedButton(
+          onPressed: () async {
+            await db!.auth.signOut();
+            if (mounted)
+              setState(() {
+                isAdmin = false;
+                tab = 0;
+              });
+          },
           child: const Text('Sign out'),
         ),
       ],
@@ -622,156 +1057,360 @@ class _ShopShellState extends State<ShopShell> {
   );
 
   Widget adminPage() {
-    if (db == null || !isAdmin) return infoCard('Admin access', 'Sign in with Rafi’s authorized admin account.');
-    return Column(children:[Padding(padding:const EdgeInsets.all(10),child:SegmentedButton<int>(segments:const [ButtonSegment(value:0,label:Text('Orders'),icon:Icon(Icons.receipt_long)),ButtonSegment(value:1,label:Text('Products'),icon:Icon(Icons.inventory_2_outlined)),ButtonSegment(value:2,label:Text('Categories'),icon:Icon(Icons.category_outlined))],selected:{adminSection},onSelectionChanged:(selection)=>setState(()=>adminSection=selection.first))),Expanded(child:switch(adminSection){0=>adminOrders(),1=>adminProducts(),_=>adminCategories()})]);
+    if (db == null || !isAdmin)
+      return infoCard(
+        'Admin access',
+        'Sign in with Rafi’s authorized admin account.',
+      );
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(10),
+          child: SegmentedButton<int>(
+            segments: const [
+              ButtonSegment(
+                value: 0,
+                label: Text('Orders'),
+                icon: Icon(Icons.receipt_long),
+              ),
+              ButtonSegment(
+                value: 1,
+                label: Text('Products'),
+                icon: Icon(Icons.inventory_2_outlined),
+              ),
+              ButtonSegment(
+                value: 2,
+                label: Text('Categories'),
+                icon: Icon(Icons.category_outlined),
+              ),
+            ],
+            selected: {adminSection},
+            onSelectionChanged: (selection) =>
+                setState(() => adminSection = selection.first),
+          ),
+        ),
+        Expanded(
+          child: switch (adminSection) {
+            0 => adminOrders(),
+            1 => adminProducts(),
+            _ => adminCategories(),
+          },
+        ),
+      ],
+    );
   }
 
   Widget adminOrders() => FutureBuilder<List<Map<String, dynamic>>>(
-      future: db!.from('orders').select('id,order_number,status,payment_state,total_birr,created_at,customer_id').order('created_at', ascending: false).limit(100),
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
-        if (snapshot.hasError) return infoCard('Orders unavailable', 'Could not load orders. Check the connection and database policies.');
-        final rows = snapshot.data ?? [];
-        return ListView(padding: const EdgeInsets.all(16), children: [
+    future: db!
+        .from('orders')
+        .select(
+          'id,order_number,status,payment_state,total_birr,created_at,customer_id',
+        )
+        .order('created_at', ascending: false)
+        .limit(100),
+    builder: (context, snapshot) {
+      if (snapshot.connectionState == ConnectionState.waiting)
+        return const Center(child: CircularProgressIndicator());
+      if (snapshot.hasError)
+        return infoCard(
+          'Orders unavailable',
+          'Could not load orders. Check the connection and database policies.',
+        );
+      final rows = snapshot.data ?? [];
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
           sectionTitle('Orders'),
           const SizedBox(height: 12),
-          if (rows.isEmpty) infoCard('Admin orders', 'New customer orders will appear here.'),
-          ...rows.map((order) => Card(
-                color: const Color(0xfffff8ee),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('Order #${order['order_number']} · ${order['total_birr']} birr', style: const TextStyle(fontWeight: FontWeight.bold)),
+          if (rows.isEmpty)
+            infoCard('Admin orders', 'New customer orders will appear here.'),
+          ...rows.map(
+            (order) => Card(
+              color: const Color(0xfffff8ee),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Order #${order['order_number']} · ${order['total_birr']} birr',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
                     const SizedBox(height: 4),
-                    Text('Order: ${order['status']}  ·  Payment: ${order['payment_state']}'),
+                    Text(
+                      'Order: ${order['status']}  ·  Payment: ${order['payment_state']}',
+                    ),
                     if (order['status'] == 'pending') ...[
                       const SizedBox(height: 10),
-                      Wrap(spacing: 8, children: [
-                        FilledButton.tonal(onPressed: () => _adminAction('admin_confirm_order', order['id'] as String), child: const Text('Confirm')),
-                        OutlinedButton(onPressed: () => _rejectOrder(order['id'] as String), child: const Text('Reject')),
-                      ]),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          FilledButton.tonal(
+                            onPressed: () => _adminAction(
+                              'admin_confirm_order',
+                              order['id'] as String,
+                            ),
+                            child: const Text('Confirm'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                _proposeOrderRevision(order['id'] as String),
+                            icon: const Icon(Icons.edit_note),
+                            label: const Text('Revise terms'),
+                          ),
+                          OutlinedButton(
+                            onPressed: () =>
+                                _rejectOrder(order['id'] as String),
+                            child: const Text('Reject'),
+                          ),
+                        ],
+                      ),
                     ],
-                  ]),
+                  ],
                 ),
-              )),
+              ),
+            ),
+          ),
           const SizedBox(height: 18),
           sectionTitle('Deposit verification'),
           FutureBuilder<List<Map<String, dynamic>>>(
-            future: db!.from('payment_submissions').select('id,order_id,amount_birr,method,reference,submitted_at').eq('state','submitted').order('submitted_at'),
+            future: db!
+                .from('payment_submissions')
+                .select('id,order_id,amount_birr,method,reference,submitted_at')
+                .eq('state', 'submitted')
+                .order('submitted_at'),
             builder: (context, paymentSnapshot) {
-              if (paymentSnapshot.connectionState == ConnectionState.waiting) return const LinearProgressIndicator();
-              if (paymentSnapshot.hasError) return infoCard('Payments unavailable', 'Could not load payment submissions.');
+              if (paymentSnapshot.connectionState == ConnectionState.waiting)
+                return const LinearProgressIndicator();
+              if (paymentSnapshot.hasError)
+                return infoCard(
+                  'Payments unavailable',
+                  'Could not load payment submissions.',
+                );
               final payments = paymentSnapshot.data ?? [];
-              if (payments.isEmpty) return infoCard('No deposits to verify', 'Submitted references are not treated as verified payments.');
-              return Column(children: payments.map((p) => Card(color: const Color(0xfffff8ee), child: ListTile(
-                title: Text('${p['amount_birr']} birr · ${p['method']}'),
-                subtitle: Text('Order ${p['order_id']}\nReference: ${p['reference'] ?? 'Not provided'}'),
-                isThreeLine: true,
-                trailing: IconButton(tooltip: 'Verify with actual transaction time', onPressed: () => _verifyDeposit(p['id'] as String), icon: const Icon(Icons.verified_outlined, color: ruby)),
-              ))).toList());
+              if (payments.isEmpty)
+                return infoCard(
+                  'No deposits to verify',
+                  'Submitted references are not treated as verified payments.',
+                );
+              return Column(
+                children: payments
+                    .map(
+                      (p) => Card(
+                        color: const Color(0xfffff8ee),
+                        child: ListTile(
+                          title: Text(
+                            '${p['amount_birr']} birr · ${p['method']}',
+                          ),
+                          subtitle: Text(
+                            'Order ${p['order_id']}\nReference: ${p['reference'] ?? 'Not provided'}',
+                          ),
+                          isThreeLine: true,
+                          trailing: IconButton(
+                            tooltip: 'Verify with actual transaction time',
+                            onPressed: () => _verifyDeposit(p['id'] as String),
+                            icon: const Icon(
+                              Icons.verified_outlined,
+                              color: ruby,
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              );
             },
           ),
           const SizedBox(height: 18),
           sectionTitle('Refunds'),
           FutureBuilder<List<Map<String, dynamic>>>(
-            future: db!.from('refunds').select('id,order_id,amount_birr,reason,status').inFilter('status',['requested','approved']).order('created_at'),
+            future: db!
+                .from('refunds')
+                .select('id,order_id,amount_birr,reason,status')
+                .inFilter('status', ['requested', 'approved'])
+                .order('created_at'),
             builder: (context, refundSnapshot) {
-              if (refundSnapshot.connectionState == ConnectionState.waiting) return const LinearProgressIndicator();
-              if (refundSnapshot.hasError) return infoCard('Refunds unavailable', 'Could not load refund records.');
+              if (refundSnapshot.connectionState == ConnectionState.waiting)
+                return const LinearProgressIndicator();
+              if (refundSnapshot.hasError)
+                return infoCard(
+                  'Refunds unavailable',
+                  'Could not load refund records.',
+                );
               final refunds = refundSnapshot.data ?? [];
-              if (refunds.isEmpty) return infoCard('No refunds to process', 'Paid is recorded only after an actual transfer.');
-              return Column(children: refunds.map((r) => Card(color: const Color(0xfffff8ee), child: ListTile(
-                title: Text('${r['amount_birr']} birr · ${r['status']}'),
-                subtitle: Text('Order ${r['order_id']}\n${r['reason']}'),
-                isThreeLine: true,
-                trailing: IconButton(tooltip: 'Record refund transfer', onPressed: () => _markRefundPaid(r['id'] as String), icon: const Icon(Icons.payments_outlined, color: ruby)),
-              ))).toList());
+              if (refunds.isEmpty)
+                return infoCard(
+                  'No refunds to process',
+                  'Paid is recorded only after an actual transfer.',
+                );
+              return Column(
+                children: refunds
+                    .map(
+                      (r) => Card(
+                        color: const Color(0xfffff8ee),
+                        child: ListTile(
+                          title: Text(
+                            '${r['amount_birr']} birr · ${r['status']}',
+                          ),
+                          subtitle: Text(
+                            'Order ${r['order_id']}\n${r['reason']}',
+                          ),
+                          isThreeLine: true,
+                          trailing: IconButton(
+                            tooltip: 'Record refund transfer',
+                            onPressed: () => _markRefundPaid(r['id'] as String),
+                            icon: const Icon(
+                              Icons.payments_outlined,
+                              color: ruby,
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              );
             },
           ),
-        ]);
-      },
+        ],
+      );
+    },
+  );
+
+  Widget adminCategories() => FutureBuilder<List<Map<String, dynamic>>>(
+    future: db!
+        .from('categories')
+        .select('id,name,visible,sort_order')
+        .order('sort_order'),
+    builder: (context, snapshot) {
+      if (snapshot.connectionState == ConnectionState.waiting)
+        return const Center(child: CircularProgressIndicator());
+      if (snapshot.hasError)
+        return infoCard('Categories unavailable', 'Could not load categories.');
+      final rows = snapshot.data ?? [];
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          FilledButton.icon(
+            onPressed: () => _editCategory(),
+            icon: const Icon(Icons.add),
+            label: const Text('Add category'),
+          ),
+          ...rows.indexed.map((entry) {
+            final i = entry.$1;
+            final c = entry.$2;
+            return Card(
+              color: const Color(0xfffff8ee),
+              child: ListTile(
+                title: Text(c['name'] as String),
+                subtitle: Text(
+                  c['visible']
+                      ? 'Shown to customers'
+                      : 'Hidden · historical references kept',
+                ),
+                leading: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: i == 0
+                          ? null
+                          : () => _moveCategory(c, rows[i - 1], -1),
+                      icon: const Icon(Icons.keyboard_arrow_up),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: i == rows.length - 1
+                          ? null
+                          : () => _moveCategory(c, rows[i + 1], 1),
+                      icon: const Icon(Icons.keyboard_arrow_down),
+                    ),
+                  ],
+                ),
+                trailing: Wrap(
+                  children: [
+                    IconButton(
+                      tooltip: 'Rename',
+                      onPressed: () => _editCategory(existing: c),
+                      icon: const Icon(Icons.edit_outlined),
+                    ),
+                    IconButton(
+                      tooltip: c['visible'] ? 'Hide' : 'Show',
+                      onPressed: () => _toggleCategory(c),
+                      icon: Icon(
+                        c['visible']
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+        ],
+      );
+    },
+  );
+
+  Widget adminProducts() => FutureBuilder<List<Map<String, dynamic>>>(
+    future: db!
+        .from('products')
+        .select('id,name,price_birr,active,category_id')
+        .order('created_at', ascending: false),
+    builder: (context, snapshot) {
+      if (snapshot.connectionState == ConnectionState.waiting)
+        return const Center(child: CircularProgressIndicator());
+      if (snapshot.hasError)
+        return infoCard('Products unavailable', 'Could not load products.');
+      final rows = snapshot.data ?? [];
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          FilledButton.icon(
+            onPressed: () => _editProduct(),
+            icon: const Icon(Icons.add),
+            label: const Text('Add product'),
+          ),
+          ...rows.map(
+            (p) => Card(
+              color: const Color(0xfffff8ee),
+              child: ListTile(
+                title: Text(p['name'] as String),
+                subtitle: Text(
+                  '${p['price_birr']} birr · ${p['active'] ? 'Available' : 'Hidden'}',
+                ),
+                trailing: Wrap(
+                  children: [
+                    IconButton(
+                      tooltip: 'Edit product',
+                      onPressed: () => _editProduct(existing: p),
+                      icon: const Icon(Icons.edit_outlined),
+                    ),
+                    Switch(
+                      value: p['active'] as bool,
+                      onChanged: (_) => _toggleProduct(p),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Future<void> _editCategory({Map<String, dynamic>? existing}) async {
+    final name = TextEditingController(
+      text: existing == null ? '' : existing['name'] as String,
     );
-
-  Widget adminCategories()=>FutureBuilder<List<Map<String,dynamic>>>(future:db!.from('categories').select('id,name,visible,sort_order').order('sort_order'),builder:(context,snapshot){if(snapshot.connectionState==ConnectionState.waiting)return const Center(child:CircularProgressIndicator());if(snapshot.hasError)return infoCard('Categories unavailable','Could not load categories.');final rows=snapshot.data??[];return ListView(padding:const EdgeInsets.all(16),children:[FilledButton.icon(onPressed:()=>_editCategory(),icon:const Icon(Icons.add),label:const Text('Add category')),...rows.indexed.map((entry){final i=entry.$1;final c=entry.$2;return Card(color:const Color(0xfffff8ee),child:ListTile(title:Text(c['name'] as String),subtitle:Text(c['visible']?'Shown to customers':'Hidden · historical references kept'),leading:Column(mainAxisAlignment:MainAxisAlignment.center,children:[IconButton(visualDensity:VisualDensity.compact,onPressed:i==0?null:()=>_moveCategory(c,rows[i-1],-1),icon:const Icon(Icons.keyboard_arrow_up)),IconButton(visualDensity:VisualDensity.compact,onPressed:i==rows.length-1?null:()=>_moveCategory(c,rows[i+1],1),icon:const Icon(Icons.keyboard_arrow_down))]),trailing:Wrap(children:[IconButton(tooltip:'Rename',onPressed:()=>_editCategory(existing:c),icon:const Icon(Icons.edit_outlined)),IconButton(tooltip:c['visible']?'Hide':'Show',onPressed:()=>_toggleCategory(c),icon:Icon(c['visible']?Icons.visibility_outlined:Icons.visibility_off_outlined))])));})]);});
-
-  Widget adminProducts()=>FutureBuilder<List<Map<String,dynamic>>>(future:db!.from('products').select('id,name,price_birr,active,category_id').order('created_at',ascending:false),builder:(context,snapshot){if(snapshot.connectionState==ConnectionState.waiting)return const Center(child:CircularProgressIndicator());if(snapshot.hasError)return infoCard('Products unavailable','Could not load products.');final rows=snapshot.data??[];return ListView(padding:const EdgeInsets.all(16),children:[FilledButton.icon(onPressed:()=>_editProduct(),icon:const Icon(Icons.add),label:const Text('Add product')),...rows.map((p)=>Card(color:const Color(0xfffff8ee),child:ListTile(title:Text(p['name'] as String),subtitle:Text('${p['price_birr']} birr · ${p['active']?'Available':'Hidden'}'),trailing:Wrap(children:[IconButton(tooltip:'Edit product',onPressed:()=>_editProduct(existing:p),icon:const Icon(Icons.edit_outlined)),Switch(value:p['active'] as bool,onChanged:(_)=>_toggleProduct(p))]))))]);});
-
-  Future<void> _editCategory({Map<String,dynamic>? existing})async{final name=TextEditingController(text:existing==null?'':existing['name'] as String);await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text(existing==null?'Add category':'Edit category'),content:TextField(controller:name,decoration:const InputDecoration(labelText:'Category name')),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{if(name.text.trim().isEmpty)return;try{if(existing==null){await db!.from('categories').insert({'name':name.text.trim(),'sort_order':DateTime.now().millisecondsSinceEpoch});}else{await db!.from('categories').update({'name':name.text.trim()}).eq('id',existing['id']);}if(!ctx.mounted)return;Navigator.pop(ctx);setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text('Could not save category: $e')));}},child:const Text('Save'))]));}
-
-  Future<void> _toggleCategory(Map<String,dynamic> category)async{try{await db!.from('categories').update({'visible':!(category['visible'] as bool)}).eq('id',category['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not update category: $e')));}}
-
-  Future<void> _moveCategory(Map<String,dynamic> category,Map<String,dynamic> neighbor,int direction)async{try{final a=category['sort_order'] as int;final b=neighbor['sort_order'] as int;await db!.from('categories').update({'sort_order':b}).eq('id',category['id']);await db!.from('categories').update({'sort_order':a}).eq('id',neighbor['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not reorder category: $e')));}}
-
-  Future<void> _toggleProduct(Map<String,dynamic> product)async{try{await db!.from('products').update({'active':!(product['active'] as bool)}).eq('id',product['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not update product: $e')));}}
-
-  Future<void> _editProduct({Map<String,dynamic>? existing})async{final name=TextEditingController(text:existing==null?'':existing['name'] as String);final price=TextEditingController(text:existing==null?'':existing['price_birr'].toString());final description=TextEditingController();await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text(existing==null?'Add product':'Edit product'),content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[TextField(controller:name,decoration:const InputDecoration(labelText:'Product name')),TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Price in birr')),TextField(controller:description,decoration:const InputDecoration(labelText:'Description'))])),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{final amount=int.tryParse(price.text);if(name.text.trim().isEmpty||amount==null||amount<0)return;try{final fields={'name':name.text.trim(),'description':description.text.trim(),'price_birr':amount};if(existing==null){await db!.from('products').insert(fields);}else{await db!.from('products').update(fields).eq('id',existing['id']);}if(!ctx.mounted)return;Navigator.pop(ctx);setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text('Could not save product: $e')));}},child:const Text('Save'))]));}
-
-  Future<void> _adminAction(String rpc, String orderId, {String? reason}) async {
-    try {
-      await db!.rpc(rpc, params: {'p_order': orderId, if (reason != null) 'p_reason': reason});
-      if (mounted) setState(() {});
-    } catch (error) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Order action failed: $error')));
-    }
-  }
-
-  Future<void> _rejectOrder(String orderId) async {
-    final reason = TextEditingController();
-    await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
-          title: const Text('Reject order'),
-          content: TextField(controller: reason, autofocus: true, decoration: const InputDecoration(labelText: 'Reason (required)')),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Back')),
-            FilledButton(onPressed: () { if (reason.text.trim().isEmpty) return; Navigator.pop(dialogContext); _adminAction('admin_reject_order', orderId, reason: reason.text.trim()); }, child: const Text('Reject order')),
-          ],
-        ));
-  }
-
-  Future<void> _verifyDeposit(String paymentId) async {
-    final transactionTime = TextEditingController();
-    await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
-      title: const Text('Verify deposit'),
-      content: TextField(controller: transactionTime, decoration: const InputDecoration(labelText: 'Actual payment time (ISO, e.g. 2026-12-21T10:30:00Z)'), keyboardType: TextInputType.datetime),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Back')), FilledButton(onPressed: () { final time = DateTime.tryParse(transactionTime.text); if (time == null) return; Navigator.pop(ctx); _verifyDepositAt(paymentId,time); }, child: const Text('Verified in account'))],
-    ));
-  }
-
-  Future<void> _verifyDepositAt(String paymentId, DateTime paidAt) async {
-    try { await db!.rpc('admin_verify_deposit', params: {'p_payment':paymentId,'p_transaction_time':paidAt.toUtc().toIso8601String(),'p_verified':true,'p_note':null}); if(mounted)setState((){}); }
-    catch(error) { if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Verification failed: $error'))); }
-  }
-
-  Future<void> _markRefundPaid(String refundId) async {
-    final destination=TextEditingController(),reference=TextEditingController();
-    await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Record refund transfer'),content:Column(mainAxisSize:MainAxisSize.min,children:[TextField(controller:destination,decoration:const InputDecoration(labelText:'Destination')),TextField(controller:reference,decoration:const InputDecoration(labelText:'Transfer reference'))]),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Back')),FilledButton(onPressed:(){if(destination.text.trim().isEmpty||reference.text.trim().isEmpty)return;Navigator.pop(ctx);_markRefundPaidNow(refundId,destination.text.trim(),reference.text.trim());},child:const Text('Record paid'))]));
-  }
-
-  Future<void> _markRefundPaidNow(String refundId,String destination,String reference) async {
-    try { await db!.rpc('admin_mark_refund_paid',params:{'p_refund':refundId,'p_destination':destination,'p_reference':reference}); if(mounted)setState((){}); }
-    catch(error) { if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Refund record failed: $error'))); }
-  }
-
-  Future<void> authDialog() async {
-    final email = TextEditingController(), password = TextEditingController();
-    await showDialog(
+    await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Sign in or create account'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: email,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(labelText: 'Email'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: password,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password'),
-            ),
-          ],
+        title: Text(existing == null ? 'Add category' : 'Edit category'),
+        content: TextField(
+          controller: name,
+          decoration: const InputDecoration(labelText: 'Category name'),
         ),
         actions: [
           TextButton(
@@ -779,38 +1418,590 @@ class _ShopShellState extends State<ShopShell> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: db == null
-                ? null
-                : () async {
-                    try {
-                      await db!.auth.signInWithPassword(
-                        email: email.text,
-                        password: password.text,
-                      );
-                    } catch (_) {
-                      try {
-                        await db!.auth.signUp(
-                          email: email.text,
-                          password: password.text,
-                        );
-                      } catch (e) {
-                        if (!ctx.mounted) return;
-                        ScaffoldMessenger.of(ctx).showSnackBar(
-                          SnackBar(content: Text('Could not sign in: $e')),
-                        );
-                        return;
-                      }
-                    }
+            onPressed: () async {
+              if (name.text.trim().isEmpty) return;
+              try {
+                if (existing == null) {
+                  await db!.from('categories').insert({
+                    'name': name.text.trim(),
+                    'sort_order': DateTime.now().millisecondsSinceEpoch,
+                  });
+                } else {
+                  await db!
+                      .from('categories')
+                      .update({'name': name.text.trim()})
+                      .eq('id', existing['id']);
+                }
                 if (!ctx.mounted) return;
-                    Navigator.pop(ctx);
-                    setState(() {});
-                _refreshAdmin();
-                  },
-            child: const Text('Continue'),
+                Navigator.pop(ctx);
+                setState(() {});
+              } catch (e) {
+                if (ctx.mounted)
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(content: Text('Could not save category: $e')),
+                  );
+              }
+            },
+            child: const Text('Save'),
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _toggleCategory(Map<String, dynamic> category) async {
+    try {
+      await db!
+          .from('categories')
+          .update({'visible': !(category['visible'] as bool)})
+          .eq('id', category['id']);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update category: $e')),
+        );
+    }
+  }
+
+  Future<void> _moveCategory(
+    Map<String, dynamic> category,
+    Map<String, dynamic> neighbor,
+    int direction,
+  ) async {
+    try {
+      final a = category['sort_order'] as int;
+      final b = neighbor['sort_order'] as int;
+      await db!
+          .from('categories')
+          .update({'sort_order': b})
+          .eq('id', category['id']);
+      await db!
+          .from('categories')
+          .update({'sort_order': a})
+          .eq('id', neighbor['id']);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not reorder category: $e')),
+        );
+    }
+  }
+
+  Future<void> _toggleProduct(Map<String, dynamic> product) async {
+    try {
+      await db!
+          .from('products')
+          .update({'active': !(product['active'] as bool)})
+          .eq('id', product['id']);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not update product: $e')));
+    }
+  }
+
+  Future<void> _editProduct({Map<String, dynamic>? existing}) async {
+    final name = TextEditingController(
+      text: existing == null ? '' : existing['name'] as String,
+    );
+    final price = TextEditingController(
+      text: existing == null ? '' : existing['price_birr'].toString(),
+    );
+    final description = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(existing == null ? 'Add product' : 'Edit product'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: name,
+                decoration: const InputDecoration(labelText: 'Product name'),
+              ),
+              TextField(
+                controller: price,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'Price in birr'),
+              ),
+              TextField(
+                controller: description,
+                decoration: const InputDecoration(labelText: 'Description'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final amount = int.tryParse(price.text);
+              if (name.text.trim().isEmpty || amount == null || amount < 0)
+                return;
+              try {
+                final fields = {
+                  'name': name.text.trim(),
+                  'description': description.text.trim(),
+                  'price_birr': amount,
+                };
+                if (existing == null) {
+                  await db!.from('products').insert(fields);
+                } else {
+                  await db!
+                      .from('products')
+                      .update(fields)
+                      .eq('id', existing['id']);
+                }
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                setState(() {});
+              } catch (e) {
+                if (ctx.mounted)
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(content: Text('Could not save product: $e')),
+                  );
+              }
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _adminAction(
+    String rpc,
+    String orderId, {
+    String? reason,
+  }) async {
+    try {
+      await db!.rpc(
+        rpc,
+        params: {'p_order': orderId, if (reason != null) 'p_reason': reason},
+      );
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Order action failed: $error')));
+    }
+  }
+
+  Future<void> _rejectOrder(String orderId) async {
+    final reason = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reject order'),
+        content: TextField(
+          controller: reason,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Reason (required)'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (reason.text.trim().isEmpty) return;
+              Navigator.pop(dialogContext);
+              _adminAction(
+                'admin_reject_order',
+                orderId,
+                reason: reason.text.trim(),
+              );
+            },
+            child: const Text('Reject order'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _proposeOrderRevision(String orderId) async {
+    final items = await db!
+        .from('order_items')
+        .select('product_id,name_snapshot,quantity')
+        .eq('order_id', orderId);
+    if (items.isEmpty || !mounted) return;
+    final reason = TextEditingController();
+    final quantities = [
+      for (final item in items)
+        TextEditingController(text: '${item['quantity']}'),
+    ];
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Propose revised terms'),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: reason,
+                  decoration: const InputDecoration(
+                    labelText: 'Reason for changes',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ...items.indexed.map(
+                  (entry) => Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: TextField(
+                      controller: quantities[entry.$1],
+                      keyboardType: TextInputType.number,
+                      decoration: InputDecoration(
+                        labelText:
+                            '${entry.$2['name_snapshot']} · quantity (0 removes item)',
+                      ),
+                    ),
+                  ),
+                ),
+                const Text(
+                  'Current catalog prices will be used. The customer must accept before confirmation.',
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              if (reason.text.trim().isEmpty) return;
+              final proposed = <Map<String, dynamic>>[];
+              for (var i = 0; i < items.length; i++) {
+                final quantity = int.tryParse(quantities[i].text);
+                if (quantity == null || quantity < 0 || quantity > 99) return;
+                if (quantity > 0 && items[i]['product_id'] != null)
+                  proposed.add({
+                    'product_id': items[i]['product_id'],
+                    'quantity': quantity,
+                  });
+              }
+              if (proposed.isEmpty) return;
+              try {
+                await db!.rpc(
+                  'admin_propose_revision',
+                  params: {
+                    'p_order': orderId,
+                    'p_reason': reason.text.trim(),
+                    'p_items': proposed,
+                  },
+                );
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                if (mounted) setState(() {});
+              } catch (e) {
+                if (ctx.mounted)
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(content: Text('Could not propose revision: $e')),
+                  );
+              }
+            },
+            child: const Text('Send for customer approval'),
+          ),
+        ],
+      ),
+    );
+    reason.dispose();
+    for (final controller in quantities) {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _verifyDeposit(String paymentId) async {
+    final transactionTime = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Verify deposit'),
+        content: TextField(
+          controller: transactionTime,
+          decoration: const InputDecoration(
+            labelText: 'Actual payment time (ISO, e.g. 2026-12-21T10:30:00Z)',
+          ),
+          keyboardType: TextInputType.datetime,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final time = DateTime.tryParse(transactionTime.text);
+              if (time == null) return;
+              Navigator.pop(ctx);
+              _verifyDepositAt(paymentId, time);
+            },
+            child: const Text('Verified in account'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _verifyDepositAt(String paymentId, DateTime paidAt) async {
+    try {
+      await db!.rpc(
+        'admin_verify_deposit',
+        params: {
+          'p_payment': paymentId,
+          'p_transaction_time': paidAt.toUtc().toIso8601String(),
+          'p_verified': true,
+          'p_note': null,
+        },
+      );
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Verification failed: $error')));
+    }
+  }
+
+  Future<void> _markRefundPaid(String refundId) async {
+    final destination = TextEditingController(),
+        reference = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Record refund transfer'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: destination,
+              decoration: const InputDecoration(labelText: 'Destination'),
+            ),
+            TextField(
+              controller: reference,
+              decoration: const InputDecoration(
+                labelText: 'Transfer reference',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (destination.text.trim().isEmpty ||
+                  reference.text.trim().isEmpty)
+                return;
+              Navigator.pop(ctx);
+              _markRefundPaidNow(
+                refundId,
+                destination.text.trim(),
+                reference.text.trim(),
+              );
+            },
+            child: const Text('Record paid'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _markRefundPaidNow(
+    String refundId,
+    String destination,
+    String reference,
+  ) async {
+    try {
+      await db!.rpc(
+        'admin_mark_refund_paid',
+        params: {
+          'p_refund': refundId,
+          'p_destination': destination,
+          'p_reference': reference,
+        },
+      );
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Refund record failed: $error')));
+    }
+  }
+
+  Future<void> authDialog() async {
+    final name = TextEditingController(),
+        phone = TextEditingController(),
+        pin = TextEditingController();
+    var registering = false;
+    var language = 'en';
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: Text(
+            registering ? 'Create your account' : 'Sign in with your phone',
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (registering) ...[
+                  TextField(
+                    controller: name,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(labelText: 'Your name'),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                TextField(
+                  controller: phone,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Phone number',
+                    hintText: '+251 9…',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: pin,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  decoration: const InputDecoration(labelText: '4–6 digit PIN'),
+                ),
+                if (registering)
+                  DropdownButtonFormField<String>(
+                    initialValue: language,
+                    decoration: const InputDecoration(labelText: 'Language'),
+                    items: const [
+                      DropdownMenuItem(value: 'en', child: Text('English')),
+                      DropdownMenuItem(value: 'am', child: Text('አማርኛ')),
+                      DropdownMenuItem(
+                        value: 'om',
+                        child: Text('Afaan Oromoo'),
+                      ),
+                    ],
+                    onChanged: (value) =>
+                        refresh(() => language = value ?? language),
+                  ),
+                TextButton(
+                  onPressed: () => refresh(() => registering = !registering),
+                  child: Text(
+                    registering
+                        ? 'Already have an account? Sign in'
+                        : 'New to Rafi Shop? Create account',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: db == null
+                  ? null
+                  : () async {
+                      final rawPhone = phone.text.trim().replaceAll(
+                        RegExp(r'[\s()-]'),
+                        '',
+                      );
+                      final normalizedPhone = rawPhone.startsWith('0')
+                          ? '+251${rawPhone.substring(1)}'
+                          : rawPhone;
+                      if (pin.text.length < 4 ||
+                          pin.text.length > 6 ||
+                          !RegExp(r'^\d+$').hasMatch(pin.text) ||
+                          !normalizedPhone.startsWith('+')) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Enter a valid international phone number and a 4–6 digit PIN.',
+                            ),
+                          ),
+                        );
+                        return;
+                      }
+                      try {
+                        if (registering) {
+                          if (name.text.trim().isEmpty) {
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              const SnackBar(content: Text('Enter your name.')),
+                            );
+                            return;
+                          }
+                          final result = await db!.auth.signUp(
+                            phone: normalizedPhone,
+                            password: pin.text,
+                            data: {
+                              'name': name.text.trim(),
+                              'language': language,
+                            },
+                          );
+                          if (result.session == null) {
+                            if (ctx.mounted)
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Account created. Sign in when phone verification is complete.',
+                                  ),
+                                ),
+                              );
+                            return;
+                          }
+                        } else {
+                          await db!.auth.signInWithPassword(
+                            phone: normalizedPhone,
+                            password: pin.text,
+                          );
+                        }
+                        if (!ctx.mounted) return;
+                        Navigator.pop(ctx);
+                        setState(() {});
+                        _refreshAdmin();
+                      } catch (e) {
+                        if (ctx.mounted)
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                registering
+                                    ? 'Could not create account: $e'
+                                    : 'Phone or PIN was not accepted.',
+                              ),
+                            ),
+                          );
+                      }
+                    },
+              child: Text(registering ? 'Create account' : 'Sign in'),
+            ),
+          ],
+        ),
+      ),
+    );
+    name.dispose();
+    phone.dispose();
+    pin.dispose();
   }
 
   Future<List<Map<String, dynamic>>> fetchCategories() async {

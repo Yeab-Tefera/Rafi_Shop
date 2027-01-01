@@ -7,15 +7,19 @@ Android customer and private admin application backed by Supabase. Business rule
 1. Install Flutter 3.47 or later, Docker Desktop, and the Supabase CLI.
 2. Copy `.env.example` to `.env.local` and fill in the Supabase project URL and publishable key.
 3. From this folder, start the isolated local backend with `supabase start`. This project uses API/database/studio/mail ports 54331–54334 so it does not overlap the older Rafi Hypermarket stack.
-4. Apply local migrations with `supabase db reset`, then run `flutter run --dart-define-from-file=.env.local`.
+4. Apply pending local migrations with `supabase migration up`, then run `flutter run --dart-define-from-file=.env.local`.
 5. Check Flutter code with `flutter analyze` and `flutter test`.
 
 Never place a Supabase secret/service-role key in `.env.local`, Flutter, or a mobile build. The publishable key is public by design; RLS policies protect customer data. The current hosted project connection file is ignored by Git.
 
 ## Backend
 
-Supabase schema and local configuration are in `supabase/`. The current migration defines customer/admin role records, catalogue and order data, independent order/payment/refund states, revision acceptance, payment evidence storage, order audit history, and transactional RPC operations. The admin role must be assigned securely to Rafi after the schema is applied. Do not grant it from the customer app.
+Supabase schema and local configuration are in `supabase/`. Migrations define customer/admin role records, phone/PIN identity profiles, catalogue and order data, independent order/payment/refund states, accepted revision snapshots, payment evidence storage, order audit history, and transactional RPC operations. The admin role must be assigned securely to Rafi after the schema is applied. Do not grant it from the customer app.
 
 ## Scope
 
-V1 excludes supplier directories, sourcing allocations, procurement workflows, automatic payment verification, automatic refund transfers, Chapa, SMS reading, and driver tracking. Push notifications use Firebase Cloud Messaging; credentials and app registration still need to be configured before delivery can be tested.
+V1 excludes supplier directories, sourcing allocations, procurement workflows, automatic payment verification, automatic refund transfers, Chapa, SMS reading, and driver tracking. The account UI uses phone and PIN; Telegram phone verification is available when `TELEGRAM_BOT_URL` is configured. Push delivery still requires Firebase project setup and credentials.
+
+## Telegram phone verification
+
+`supabase/functions/telegram-webhook/` receives Telegram contact shares. Deploy it with `supabase functions deploy telegram-webhook --no-verify-jwt`, then set `TELEGRAM_BOT_TOKEN` and a random `TELEGRAM_WEBHOOK_SECRET` as Supabase function secrets. Register Telegram's webhook URL with that secret token. Set the public bot link in `.env.local` as `TELEGRAM_BOT_URL=https://t.me/<bot_username>`. The user-facing build must never contain the bot token or service-role key.

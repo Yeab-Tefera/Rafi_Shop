@@ -28,3 +28,6 @@ file_size_limit = "10MiB"
 [local_smtp]
 enabled = true
 port = 54334
+
+[functions.telegram-webhook]
+verify_jwt = false
