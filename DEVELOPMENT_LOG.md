@@ -23,7 +23,8 @@
 ## Remaining work
 
 - Complete and review transactional backend operations, including stock reservation/release, manual payment verification timestamps, refund payment recording, call/order status history, broadcasts, and notification delivery.
-- Add the Admin App and complete customer workflows (phone/Telegram account verification, checkout/payment evidence, revisions, order cancellation/refund, receipts, delivery).
+- Replace the current email/password placeholder with the SAD-approved phone/Telegram and PIN account flow. Finish customer payment evidence, revision decisions, order cancellation/refund, receipts, and delivery workflows.
+- Complete admin revised-price proposal and all documented order/payment moderation actions; add image upload and category/order controls where required by the final rules.
 - Apply the reviewed migration to the hosted Supabase project and validate RLS and workflows there.
-- Resolve Gradle lock and obtain a successful Android build, analyzer run, and test suite.
+- Finish the Android build once the required NDK is installed, then rerun analyzer and test suite after each remaining implementation phase.
 - Add FCM server integration and admin/customer notification preferences.
