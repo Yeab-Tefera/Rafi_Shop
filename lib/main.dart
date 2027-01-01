@@ -63,12 +63,27 @@ class _ShopShellState extends State<ShopShell> {
   final search = TextEditingController();
   final city = TextEditingController(text: 'Addis Ababa');
   final address = TextEditingController();
+  bool isAdmin = false;
   bool get connected => supabaseConfigured;
   SupabaseClient? get db => connected ? Supabase.instance.client : null;
 
   @override
+  void initState() {
+    super.initState();
+    _refreshAdmin();
+  }
+
+  Future<void> _refreshAdmin() async {
+    if (db?.auth.currentUser == null) return;
+    try {
+      final role = await db!.from('user_roles').select('role').eq('user_id', db!.auth.currentUser!.id).eq('role', 'admin').maybeSingle();
+      if (mounted) setState(() => isAdmin = role != null);
+    } catch (_) {}
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final pages = [home(), catalog(), cartPage(), orders(), account()];
+    final pages = [home(), catalog(), cartPage(), orders(), account(), if (isAdmin) adminPage()];
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -118,6 +133,11 @@ class _ShopShellState extends State<ShopShell> {
             icon: Icon(Icons.person_outline),
             label: 'Account',
           ),
+          if (isAdmin)
+            const NavigationDestination(
+              icon: Icon(Icons.admin_panel_settings_outlined),
+              label: 'Admin',
+            ),
         ],
       ),
     );
@@ -586,8 +606,8 @@ class _ShopShellState extends State<ShopShell> {
           title: Text(db!.auth.currentUser!.email ?? 'Signed in'),
           subtitle: const Text('Customer account'),
         ),
-        OutlinedButton(
-          onPressed: () => db!.auth.signOut(),
+            OutlinedButton(
+              onPressed: () async { await db!.auth.signOut(); if(mounted)setState((){isAdmin=false;tab=0;}); },
           child: const Text('Sign out'),
         ),
       ],
@@ -599,6 +619,120 @@ class _ShopShellState extends State<ShopShell> {
       ),
     ],
   );
+
+  Widget adminPage() {
+    if (db == null || !isAdmin) return infoCard('Admin access', 'Sign in with Rafi’s authorized admin account.');
+    return FutureBuilder<List<Map<String, dynamic>>>(
+      future: db!.from('orders').select('id,order_number,status,payment_state,total_birr,created_at,customer_id').order('created_at', ascending: false).limit(100),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
+        if (snapshot.hasError) return infoCard('Orders unavailable', 'Could not load orders. Check the connection and database policies.');
+        final rows = snapshot.data ?? [];
+        return ListView(padding: const EdgeInsets.all(16), children: [
+          sectionTitle('Orders'),
+          const SizedBox(height: 12),
+          if (rows.isEmpty) infoCard('Admin orders', 'New customer orders will appear here.'),
+          ...rows.map((order) => Card(
+                color: const Color(0xfffff8ee),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('Order #${order['order_number']} · ${order['total_birr']} birr', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 4),
+                    Text('Order: ${order['status']}  ·  Payment: ${order['payment_state']}'),
+                    if (order['status'] == 'pending') ...[
+                      const SizedBox(height: 10),
+                      Wrap(spacing: 8, children: [
+                        FilledButton.tonal(onPressed: () => _adminAction('admin_confirm_order', order['id'] as String), child: const Text('Confirm')),
+                        OutlinedButton(onPressed: () => _rejectOrder(order['id'] as String), child: const Text('Reject')),
+                      ]),
+                    ],
+                  ]),
+                ),
+              )),
+          const SizedBox(height: 18),
+          sectionTitle('Deposit verification'),
+          FutureBuilder<List<Map<String, dynamic>>>(
+            future: db!.from('payment_submissions').select('id,order_id,amount_birr,method,reference,submitted_at').eq('state','submitted').order('submitted_at'),
+            builder: (context, paymentSnapshot) {
+              if (paymentSnapshot.connectionState == ConnectionState.waiting) return const LinearProgressIndicator();
+              if (paymentSnapshot.hasError) return infoCard('Payments unavailable', 'Could not load payment submissions.');
+              final payments = paymentSnapshot.data ?? [];
+              if (payments.isEmpty) return infoCard('No deposits to verify', 'Submitted references are not treated as verified payments.');
+              return Column(children: payments.map((p) => Card(color: const Color(0xfffff8ee), child: ListTile(
+                title: Text('${p['amount_birr']} birr · ${p['method']}'),
+                subtitle: Text('Order ${p['order_id']}\nReference: ${p['reference'] ?? 'Not provided'}'),
+                isThreeLine: true,
+                trailing: IconButton(tooltip: 'Verify with actual transaction time', onPressed: () => _verifyDeposit(p['id'] as String), icon: const Icon(Icons.verified_outlined, color: ruby)),
+              ))).toList());
+            },
+          ),
+          const SizedBox(height: 18),
+          sectionTitle('Refunds'),
+          FutureBuilder<List<Map<String, dynamic>>>(
+            future: db!.from('refunds').select('id,order_id,amount_birr,reason,status').inFilter('status',['requested','approved']).order('created_at'),
+            builder: (context, refundSnapshot) {
+              if (refundSnapshot.connectionState == ConnectionState.waiting) return const LinearProgressIndicator();
+              if (refundSnapshot.hasError) return infoCard('Refunds unavailable', 'Could not load refund records.');
+              final refunds = refundSnapshot.data ?? [];
+              if (refunds.isEmpty) return infoCard('No refunds to process', 'Paid is recorded only after an actual transfer.');
+              return Column(children: refunds.map((r) => Card(color: const Color(0xfffff8ee), child: ListTile(
+                title: Text('${r['amount_birr']} birr · ${r['status']}'),
+                subtitle: Text('Order ${r['order_id']}\n${r['reason']}'),
+                isThreeLine: true,
+                trailing: IconButton(tooltip: 'Record refund transfer', onPressed: () => _markRefundPaid(r['id'] as String), icon: const Icon(Icons.payments_outlined, color: ruby)),
+              ))).toList());
+            },
+          ),
+        ]);
+      },
+    );
+  }
+
+  Future<void> _adminAction(String rpc, String orderId, {String? reason}) async {
+    try {
+      await db!.rpc(rpc, params: {'p_order': orderId, if (reason != null) 'p_reason': reason});
+      if (mounted) setState(() {});
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Order action failed: $error')));
+    }
+  }
+
+  Future<void> _rejectOrder(String orderId) async {
+    final reason = TextEditingController();
+    await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
+          title: const Text('Reject order'),
+          content: TextField(controller: reason, autofocus: true, decoration: const InputDecoration(labelText: 'Reason (required)')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Back')),
+            FilledButton(onPressed: () { if (reason.text.trim().isEmpty) return; Navigator.pop(dialogContext); _adminAction('admin_reject_order', orderId, reason: reason.text.trim()); }, child: const Text('Reject order')),
+          ],
+        ));
+  }
+
+  Future<void> _verifyDeposit(String paymentId) async {
+    final transactionTime = TextEditingController();
+    await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Verify deposit'),
+      content: TextField(controller: transactionTime, decoration: const InputDecoration(labelText: 'Actual payment time (ISO, e.g. 2026-12-21T10:30:00Z)'), keyboardType: TextInputType.datetime),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Back')), FilledButton(onPressed: () { final time = DateTime.tryParse(transactionTime.text); if (time == null) return; Navigator.pop(ctx); _verifyDepositAt(paymentId,time); }, child: const Text('Verified in account'))],
+    ));
+  }
+
+  Future<void> _verifyDepositAt(String paymentId, DateTime paidAt) async {
+    try { await db!.rpc('admin_verify_deposit', params: {'p_payment':paymentId,'p_transaction_time':paidAt.toUtc().toIso8601String(),'p_verified':true,'p_note':null}); if(mounted)setState((){}); }
+    catch(error) { if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Verification failed: $error'))); }
+  }
+
+  Future<void> _markRefundPaid(String refundId) async {
+    final destination=TextEditingController(),reference=TextEditingController();
+    await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Record refund transfer'),content:Column(mainAxisSize:MainAxisSize.min,children:[TextField(controller:destination,decoration:const InputDecoration(labelText:'Destination')),TextField(controller:reference,decoration:const InputDecoration(labelText:'Transfer reference'))]),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Back')),FilledButton(onPressed:(){if(destination.text.trim().isEmpty||reference.text.trim().isEmpty)return;Navigator.pop(ctx);_markRefundPaidNow(refundId,destination.text.trim(),reference.text.trim());},child:const Text('Record paid'))]));
+  }
+
+  Future<void> _markRefundPaidNow(String refundId,String destination,String reference) async {
+    try { await db!.rpc('admin_mark_refund_paid',params:{'p_refund':refundId,'p_destination':destination,'p_reference':reference}); if(mounted)setState((){}); }
+    catch(error) { if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Refund record failed: $error'))); }
+  }
 
   Future<void> authDialog() async {
     final email = TextEditingController(), password = TextEditingController();
@@ -650,9 +784,10 @@ class _ShopShellState extends State<ShopShell> {
                         return;
                       }
                     }
-                    if (!ctx.mounted) return;
+                if (!ctx.mounted) return;
                     Navigator.pop(ctx);
                     setState(() {});
+                _refreshAdmin();
                   },
             child: const Text('Continue'),
           ),

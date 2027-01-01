@@ -25,6 +25,6 @@ enable_signup = true
 enabled = true
 file_size_limit = "10MiB"
 
-[inbucket]
+[local_smtp]
 enabled = true
 port = 54334
