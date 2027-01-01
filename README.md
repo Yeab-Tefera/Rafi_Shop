@@ -23,3 +23,5 @@ V1 excludes supplier directories, sourcing allocations, procurement workflows, a
 ## Telegram phone verification
 
 `supabase/functions/telegram-webhook/` receives Telegram contact shares. Deploy it with `supabase functions deploy telegram-webhook --no-verify-jwt`, then set `TELEGRAM_BOT_TOKEN` and a random `TELEGRAM_WEBHOOK_SECRET` as Supabase function secrets. Register Telegram's webhook URL with that secret token. Set the public bot link in `.env.local` as `TELEGRAM_BOT_URL=https://t.me/<bot_username>`. The user-facing build must never contain the bot token or service-role key.
+
+Phone/password sign-in uses the customer phone number and 4–6 digit PIN (Supabase Auth stores the credential hash). Phone confirmation stays off because V1 uses Telegram verification and still permits unverified customers who Rafi can confirm by call. On the hosted project, enable the Phone provider without an SMS confirmation provider. Assign the first admin role only from Supabase SQL Editor after Rafi has registered; never from the app.
