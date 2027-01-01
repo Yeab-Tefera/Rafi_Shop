@@ -64,6 +64,7 @@ class _ShopShellState extends State<ShopShell> {
   final city = TextEditingController(text: 'Addis Ababa');
   final address = TextEditingController();
   bool isAdmin = false;
+  int adminSection = 0;
   bool get connected => supabaseConfigured;
   SupabaseClient? get db => connected ? Supabase.instance.client : null;
 
@@ -622,7 +623,10 @@ class _ShopShellState extends State<ShopShell> {
 
   Widget adminPage() {
     if (db == null || !isAdmin) return infoCard('Admin access', 'Sign in with Rafi’s authorized admin account.');
-    return FutureBuilder<List<Map<String, dynamic>>>(
+    return Column(children:[Padding(padding:const EdgeInsets.all(10),child:SegmentedButton<int>(segments:const [ButtonSegment(value:0,label:Text('Orders'),icon:Icon(Icons.receipt_long)),ButtonSegment(value:1,label:Text('Products'),icon:Icon(Icons.inventory_2_outlined)),ButtonSegment(value:2,label:Text('Categories'),icon:Icon(Icons.category_outlined))],selected:{adminSection},onSelectionChanged:(selection)=>setState(()=>adminSection=selection.first))),Expanded(child:switch(adminSection){0=>adminOrders(),1=>adminProducts(),_=>adminCategories()})]);
+  }
+
+  Widget adminOrders() => FutureBuilder<List<Map<String, dynamic>>>(
       future: db!.from('orders').select('id,order_number,status,payment_state,total_birr,created_at,customer_id').order('created_at', ascending: false).limit(100),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
@@ -687,7 +691,20 @@ class _ShopShellState extends State<ShopShell> {
         ]);
       },
     );
-  }
+
+  Widget adminCategories()=>FutureBuilder<List<Map<String,dynamic>>>(future:db!.from('categories').select('id,name,visible,sort_order').order('sort_order'),builder:(context,snapshot){if(snapshot.connectionState==ConnectionState.waiting)return const Center(child:CircularProgressIndicator());if(snapshot.hasError)return infoCard('Categories unavailable','Could not load categories.');final rows=snapshot.data??[];return ListView(padding:const EdgeInsets.all(16),children:[FilledButton.icon(onPressed:()=>_editCategory(),icon:const Icon(Icons.add),label:const Text('Add category')),...rows.indexed.map((entry){final i=entry.$1;final c=entry.$2;return Card(color:const Color(0xfffff8ee),child:ListTile(title:Text(c['name'] as String),subtitle:Text(c['visible']?'Shown to customers':'Hidden · historical references kept'),leading:Column(mainAxisAlignment:MainAxisAlignment.center,children:[IconButton(visualDensity:VisualDensity.compact,onPressed:i==0?null:()=>_moveCategory(c,rows[i-1],-1),icon:const Icon(Icons.keyboard_arrow_up)),IconButton(visualDensity:VisualDensity.compact,onPressed:i==rows.length-1?null:()=>_moveCategory(c,rows[i+1],1),icon:const Icon(Icons.keyboard_arrow_down))]),trailing:Wrap(children:[IconButton(tooltip:'Rename',onPressed:()=>_editCategory(existing:c),icon:const Icon(Icons.edit_outlined)),IconButton(tooltip:c['visible']?'Hide':'Show',onPressed:()=>_toggleCategory(c),icon:Icon(c['visible']?Icons.visibility_outlined:Icons.visibility_off_outlined))])));})]);});
+
+  Widget adminProducts()=>FutureBuilder<List<Map<String,dynamic>>>(future:db!.from('products').select('id,name,price_birr,active,category_id').order('created_at',ascending:false),builder:(context,snapshot){if(snapshot.connectionState==ConnectionState.waiting)return const Center(child:CircularProgressIndicator());if(snapshot.hasError)return infoCard('Products unavailable','Could not load products.');final rows=snapshot.data??[];return ListView(padding:const EdgeInsets.all(16),children:[FilledButton.icon(onPressed:()=>_editProduct(),icon:const Icon(Icons.add),label:const Text('Add product')),...rows.map((p)=>Card(color:const Color(0xfffff8ee),child:ListTile(title:Text(p['name'] as String),subtitle:Text('${p['price_birr']} birr · ${p['active']?'Available':'Hidden'}'),trailing:Wrap(children:[IconButton(tooltip:'Edit product',onPressed:()=>_editProduct(existing:p),icon:const Icon(Icons.edit_outlined)),Switch(value:p['active'] as bool,onChanged:(_)=>_toggleProduct(p))]))))]);});
+
+  Future<void> _editCategory({Map<String,dynamic>? existing})async{final name=TextEditingController(text:existing?['name'] as String???'');await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text(existing==null?'Add category':'Edit category'),content:TextField(controller:name,decoration:const InputDecoration(labelText:'Category name')),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{if(name.text.trim().isEmpty)return;try{if(existing==null){await db!.from('categories').insert({'name':name.text.trim(),'sort_order':DateTime.now().millisecondsSinceEpoch});}else{await db!.from('categories').update({'name':name.text.trim()}).eq('id',existing['id']);}if(!ctx.mounted)return;Navigator.pop(ctx);setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text('Could not save category: $e')));}},child:const Text('Save'))]));}
+
+  Future<void> _toggleCategory(Map<String,dynamic> category)async{try{await db!.from('categories').update({'visible':!(category['visible'] as bool)}).eq('id',category['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not update category: $e')));}}
+
+  Future<void> _moveCategory(Map<String,dynamic> category,Map<String,dynamic> neighbor,int direction)async{try{final a=category['sort_order'] as int;final b=neighbor['sort_order'] as int;await db!.from('categories').update({'sort_order':b}).eq('id',category['id']);await db!.from('categories').update({'sort_order':a}).eq('id',neighbor['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not reorder category: $e')));}}
+
+  Future<void> _toggleProduct(Map<String,dynamic> product)async{try{await db!.from('products').update({'active':!(product['active'] as bool)}).eq('id',product['id']);if(mounted)setState((){});}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Could not update product: $e')));}}
+
+  Future<void> _editProduct({Map<String,dynamic>? existing})async{final name=TextEditingController(text:existing?['name'] as String???'');final price=TextEditingController(text:existing?['price_birr']?.toString()??'');final description=TextEditingController();await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text(existing==null?'Add product':'Edit product'),content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[TextField(controller:name,decoration:const InputDecoration(labelText:'Product name')),TextField(controller:price,keyboardType:TextInputType.number,decoration:const InputDecoration(labelText:'Price in birr')),TextField(controller:description,decoration:const InputDecoration(labelText:'Description'))])),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()async{final amount=int.tryParse(price.text);if(name.text.trim().isEmpty||amount==null||amount<0)return;try{final fields={'name':name.text.trim(),'description':description.text.trim(),'price_birr':amount};if(existing==null){await db!.from('products').insert(fields);}else{await db!.from('products').update(fields).eq('id',existing['id']);}if(!ctx.mounted)return;Navigator.pop(ctx);setState((){});}catch(e){if(ctx.mounted)ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content:Text('Could not save product: $e')));}},child:const Text('Save'))]));}
 
   Future<void> _adminAction(String rpc, String orderId, {String? reason}) async {
     try {
