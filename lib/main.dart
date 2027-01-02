@@ -130,41 +130,43 @@ class _ShopShellState extends State<ShopShell> {
       body: widget.adminBuild
           ? (isAdmin ? adminPage() : adminLoginPage())
           : pages[tab],
-      bottomNavigationBar: widget.adminBuild ? null : NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: (i) => setState(() => tab = i),
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            label: 'Home',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.grid_view_outlined),
-            label: 'Shop',
-          ),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: cart.isNotEmpty,
-              label: Text('${cart.values.fold<int>(0, (a, b) => a + b)}'),
-              child: const Icon(Icons.shopping_bag_outlined),
+      bottomNavigationBar: widget.adminBuild
+          ? null
+          : NavigationBar(
+              selectedIndex: tab,
+              onDestinationSelected: (i) => setState(() => tab = i),
+              destinations: [
+                const NavigationDestination(
+                  icon: Icon(Icons.home_outlined),
+                  label: 'Home',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.grid_view_outlined),
+                  label: 'Shop',
+                ),
+                NavigationDestination(
+                  icon: Badge(
+                    isLabelVisible: cart.isNotEmpty,
+                    label: Text('${cart.values.fold<int>(0, (a, b) => a + b)}'),
+                    child: const Icon(Icons.shopping_bag_outlined),
+                  ),
+                  label: 'Cart',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.receipt_long_outlined),
+                  label: 'Orders',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.person_outline),
+                  label: 'Account',
+                ),
+                if (isAdmin)
+                  const NavigationDestination(
+                    icon: Icon(Icons.admin_panel_settings_outlined),
+                    label: 'Admin',
+                  ),
+              ],
             ),
-            label: 'Cart',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.receipt_long_outlined),
-            label: 'Orders',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            label: 'Account',
-          ),
-          if (isAdmin)
-            const NavigationDestination(
-              icon: Icon(Icons.admin_panel_settings_outlined),
-              label: 'Admin',
-            ),
-        ],
-      ),
     );
   }
 
@@ -1066,11 +1068,22 @@ class _ShopShellState extends State<ShopShell> {
     children: [
       const Icon(Icons.admin_panel_settings_outlined, size: 56, color: ruby),
       const SizedBox(height: 16),
-      const Text('Rafi Shop Admin', textAlign: TextAlign.center, style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+      const Text(
+        'Rafi Shop Admin',
+        textAlign: TextAlign.center,
+        style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+      ),
       const SizedBox(height: 10),
-      infoCard('Private admin access', 'Sign in with Rafi’s registered phone and PIN. Access is granted only when the account has the admin role.'),
+      infoCard(
+        'Private admin access',
+        'Sign in with Rafi’s registered phone and PIN. Access is granted only when the account has the admin role.',
+      ),
       const SizedBox(height: 16),
-      FilledButton.icon(onPressed: () => authDialog(adminOnly: true), icon: const Icon(Icons.lock_open), label: const Text('Admin sign in')),
+      FilledButton.icon(
+        onPressed: () => authDialog(adminOnly: true),
+        icon: const Icon(Icons.lock_open),
+        label: const Text('Admin sign in'),
+      ),
     ],
   );
 
@@ -1158,6 +1171,34 @@ class _ShopShellState extends State<ShopShell> {
                     Text(
                       'Order: ${order['status']}  ·  Payment: ${order['payment_state']}',
                     ),
+                    FutureBuilder<Map<String, dynamic>?>(
+                      future: db!
+                          .from('profiles')
+                          .select('name,phone,phone_verified')
+                          .eq('id', order['customer_id'])
+                          .maybeSingle(),
+                      builder: (context, customerSnapshot) {
+                        final customer = customerSnapshot.data;
+                        if (customer == null) return const SizedBox.shrink();
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(customer['name'] as String),
+                          subtitle: Text(
+                            '${customer['phone']} · ${customer['phone_verified'] == true ? 'Verified' : 'Not verified'}',
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Call customer',
+                            onPressed: () => launchUrl(
+                              Uri(
+                                scheme: 'tel',
+                                path: customer['phone'] as String,
+                              ),
+                            ),
+                            icon: const Icon(Icons.call_outlined, color: ruby),
+                          ),
+                        );
+                      },
+                    ),
                     if (order['status'] == 'pending') ...[
                       const SizedBox(height: 10),
                       Wrap(
@@ -1180,6 +1221,53 @@ class _ShopShellState extends State<ShopShell> {
                             onPressed: () =>
                                 _rejectOrder(order['id'] as String),
                             child: const Text('Reject'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                _recordCustomerCall(order['id'] as String),
+                            icon: const Icon(Icons.call_outlined),
+                            label: const Text('Record call'),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (order['status'] == 'confirmed' ||
+                        order['status'] == 'out_for_delivery') ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          if (order['status'] == 'confirmed')
+                            FilledButton.tonal(
+                              onPressed: () => _adminAction(
+                                'admin_update_order_status',
+                                order['id'] as String,
+                                nextStatus: 'out_for_delivery',
+                              ),
+                              child: const Text('Out for delivery'),
+                            ),
+                          if (order['status'] == 'out_for_delivery') ...[
+                            FilledButton.tonal(
+                              onPressed: () => _adminAction(
+                                'admin_update_order_status',
+                                order['id'] as String,
+                                nextStatus: 'completed',
+                              ),
+                              child: const Text('Complete'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () => _adminStatusWithReason(
+                                order['id'] as String,
+                                'failed_delivery',
+                              ),
+                              child: const Text('Failed delivery'),
+                            ),
+                          ],
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                _recordCustomerCall(order['id'] as String),
+                            icon: const Icon(Icons.call_outlined),
+                            label: const Text('Record call'),
                           ),
                         ],
                       ),
@@ -1599,11 +1687,16 @@ class _ShopShellState extends State<ShopShell> {
     String rpc,
     String orderId, {
     String? reason,
+    String? nextStatus,
   }) async {
     try {
       await db!.rpc(
         rpc,
-        params: {'p_order': orderId, if (reason != null) 'p_reason': reason},
+        params: {
+          'p_order': orderId,
+          if (reason != null) 'p_reason': reason,
+          if (nextStatus != null) 'p_next': nextStatus,
+        },
       );
       if (mounted) setState(() {});
     } catch (error) {
@@ -1612,6 +1705,112 @@ class _ShopShellState extends State<ShopShell> {
           context,
         ).showSnackBar(SnackBar(content: Text('Order action failed: $error')));
     }
+  }
+
+  Future<void> _adminStatusWithReason(String orderId, String nextStatus) async {
+    final reason = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Record failed delivery'),
+        content: TextField(
+          controller: reason,
+          decoration: const InputDecoration(labelText: 'Reason required'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Back'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (reason.text.trim().isEmpty) return;
+              Navigator.pop(ctx);
+              _adminAction(
+                'admin_update_order_status',
+                orderId,
+                nextStatus: nextStatus,
+                reason: reason.text.trim(),
+              );
+            },
+            child: const Text('Save outcome'),
+          ),
+        ],
+      ),
+    );
+    reason.dispose();
+  }
+
+  Future<void> _recordCustomerCall(String orderId) async {
+    final notes = TextEditingController();
+    var outcome = 'answered';
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Record customer call'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: outcome,
+                decoration: const InputDecoration(labelText: 'Call outcome'),
+                items: const [
+                  DropdownMenuItem(value: 'answered', child: Text('Answered')),
+                  DropdownMenuItem(
+                    value: 'no_answer',
+                    child: Text('No answer'),
+                  ),
+                  DropdownMenuItem(value: 'busy', child: Text('Busy')),
+                  DropdownMenuItem(
+                    value: 'callback_requested',
+                    child: Text('Call back requested'),
+                  ),
+                ],
+                onChanged: (value) => refresh(() => outcome = value ?? outcome),
+              ),
+              TextField(
+                controller: notes,
+                decoration: const InputDecoration(
+                  labelText: 'Agreement or notes (optional)',
+                ),
+                maxLines: 3,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  await db!.rpc(
+                    'admin_record_customer_call',
+                    params: {
+                      'p_order': orderId,
+                      'p_outcome': outcome,
+                      'p_notes': notes.text.trim(),
+                    },
+                  );
+                  if (!ctx.mounted) return;
+                  Navigator.pop(ctx);
+                  if (mounted) setState(() {});
+                } catch (e) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(content: Text('Could not save call: $e')),
+                    );
+                }
+              },
+              child: const Text('Save call'),
+            ),
+          ],
+        ),
+      ),
+    );
+    notes.dispose();
   }
 
   Future<void> _rejectOrder(String orderId) async {
@@ -1921,15 +2120,15 @@ class _ShopShellState extends State<ShopShell> {
                     onChanged: (value) =>
                         refresh(() => language = value ?? language),
                   ),
-            if (!adminOnly)
-              TextButton(
-                onPressed: () => refresh(() => registering = !registering),
-                child: Text(
-                  registering
-                      ? 'Already have an account? Sign in'
-                      : 'New to Rafi Shop? Create account',
-                ),
-              ),
+                if (!adminOnly)
+                  TextButton(
+                    onPressed: () => refresh(() => registering = !registering),
+                    child: Text(
+                      registering
+                          ? 'Already have an account? Sign in'
+                          : 'New to Rafi Shop? Create account',
+                    ),
+                  ),
               ],
             ),
           ),

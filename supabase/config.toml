@@ -22,7 +22,7 @@ additional_redirect_urls = ["io.supabase.rafishop://login-callback"]
 enable_signup = true
 
 [auth.sms]
-enable_signup = true
+enabled = true
 enable_confirmations = false
 
 [storage]
