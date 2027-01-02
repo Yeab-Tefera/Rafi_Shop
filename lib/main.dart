@@ -8,6 +8,7 @@ const cream = Color(0xfffcedd8);
 const gold = Color(0xffe9b979);
 bool supabaseConfigured = false;
 const telegramBotUrl = String.fromEnvironment('TELEGRAM_BOT_URL');
+const adminBuild = bool.fromEnvironment('ADMIN_BUILD', defaultValue: false);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -17,11 +18,12 @@ Future<void> main() async {
     await Supabase.initialize(url: url, publishableKey: key);
     supabaseConfigured = true;
   }
-  runApp(const RafiShopApp());
+  runApp(const RafiShopApp(adminBuild: adminBuild));
 }
 
 class RafiShopApp extends StatelessWidget {
-  const RafiShopApp({super.key});
+  const RafiShopApp({super.key, this.adminBuild = false});
+  final bool adminBuild;
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Rafi Shop',
@@ -48,12 +50,13 @@ class RafiShopApp extends StatelessWidget {
         ),
       ),
     ),
-    home: const ShopShell(),
+    home: ShopShell(adminBuild: adminBuild),
   );
 }
 
 class ShopShell extends StatefulWidget {
-  const ShopShell({super.key});
+  const ShopShell({super.key, this.adminBuild = false});
+  final bool adminBuild;
   @override
   State<ShopShell> createState() => _ShopShellState();
 }
@@ -124,8 +127,10 @@ class _ShopShellState extends State<ShopShell> {
           const SizedBox(width: 8),
         ],
       ),
-      body: pages[tab],
-      bottomNavigationBar: NavigationBar(
+      body: widget.adminBuild
+          ? (isAdmin ? adminPage() : adminLoginPage())
+          : pages[tab],
+      bottomNavigationBar: widget.adminBuild ? null : NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => tab = i),
         destinations: [
@@ -1056,6 +1061,19 @@ class _ShopShellState extends State<ShopShell> {
     ],
   );
 
+  Widget adminLoginPage() => ListView(
+    padding: const EdgeInsets.all(24),
+    children: [
+      const Icon(Icons.admin_panel_settings_outlined, size: 56, color: ruby),
+      const SizedBox(height: 16),
+      const Text('Rafi Shop Admin', textAlign: TextAlign.center, style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 10),
+      infoCard('Private admin access', 'Sign in with Rafi’s registered phone and PIN. Access is granted only when the account has the admin role.'),
+      const SizedBox(height: 16),
+      FilledButton.icon(onPressed: () => authDialog(adminOnly: true), icon: const Icon(Icons.lock_open), label: const Text('Admin sign in')),
+    ],
+  );
+
   Widget adminPage() {
     if (db == null || !isAdmin)
       return infoCard(
@@ -1847,7 +1865,7 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
-  Future<void> authDialog() async {
+  Future<void> authDialog({bool adminOnly = false}) async {
     final name = TextEditingController(),
         phone = TextEditingController(),
         pin = TextEditingController();
@@ -1903,14 +1921,15 @@ class _ShopShellState extends State<ShopShell> {
                     onChanged: (value) =>
                         refresh(() => language = value ?? language),
                   ),
-                TextButton(
-                  onPressed: () => refresh(() => registering = !registering),
-                  child: Text(
-                    registering
-                        ? 'Already have an account? Sign in'
-                        : 'New to Rafi Shop? Create account',
-                  ),
+            if (!adminOnly)
+              TextButton(
+                onPressed: () => refresh(() => registering = !registering),
+                child: Text(
+                  registering
+                      ? 'Already have an account? Sign in'
+                      : 'New to Rafi Shop? Create account',
                 ),
+              ),
               ],
             ),
           ),

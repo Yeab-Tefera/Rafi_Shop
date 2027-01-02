@@ -2,27 +2,27 @@
 
 ## Implemented
 
-- Flutter Android project using Flutter 3.47.7 and Dart 3.13.5, in the approved ruby, black, ivory and gold visual direction.
-- Customer catalogue/search, cart, server-calculated checkout, order list/details, revision accept/decline, deposit reference submission, eligible refund request, profile and notification inbox.
-- Phone/PIN account flow with a Supabase profile trigger; Telegram contact verification challenge and webhook implementation. The bot still needs its owner credentials and webhook deployment.
-- Role-gated admin screens for order confirm/reject, revised-term proposals, manual deposit verification, recording refunds paid, product editing/availability, and category create/rename/reorder/show/hide.
-- Supabase migrations `001`–`007` for core schema/RLS/storage, order operations, accepted revision snapshots, deposit reconciliation, phone profiles, Telegram challenges and full verified-deposit refunds.
-- Excluded supplier/procurement workflows, automatic payment verification/transfers, Chapa and SMS reading.
+- Flutter Android project using Flutter 3.47.7 and Dart 3.13.5 in the approved ruby, black, ivory and gold visual direction.
+- Customer catalogue/search, cart, server-calculated checkout, order history/details, revision accept/decline, deposit reference submission, eligible refund request, profile and notification inbox.
+- Phone/PIN account flow, profile creation trigger, promo preference RPC, Telegram verification challenge and webhook function. The live bot still needs owner credentials and deployment.
+- Separate customer and private admin Android flavors. Admin sign-in is role-gated and cannot self-register. Admin workflows cover order confirm/reject, revised terms, manual payment verification, refund transfer recording, product editing/availability and category create/rename/reorder/show/hide.
+- Supabase migrations 001–007 for schema/RLS/storage, transactional order operations, revision snapshots, deposit reconciliation, phone profiles, Telegram challenges and full verified-deposit refunds.
+- V1 excludes supplier/procurement features, automatic payment verification/transfers, Chapa and SMS reading.
 
 ## Validation
 
-- `flutter test --no-pub`: passed after current phone/PIN and Telegram challenge UI changes.
-- `flutter analyze --no-pub`: completed once with no compile errors and 44 informational lints; a later analyzer run stalled and was stopped.
-- `supabase migration up`: migrations `001`–`007` applied to the local Docker database.
-- `supabase db lint --local`: no schema errors; two warnings remain for unused PL/pgSQL variables in `admin_confirm_order` and `admin_update_order_status`.
-- Android debug build reached Gradle configuration but failed because NDK 28.2.13676358 is only partially installed. The command-line SDK manager could not reach Android's package repository. The owner is installing it through Android Studio SDK Manager.
-- Telegram webhook is not deployed or tested against a live bot. Hosted Supabase migrations are not applied. The latest implementation checkpoint is committed locally; GitHub push attempts have stalled.
+- Customer debug APK built successfully: `build/app/outputs/flutter-apk/app-customer-debug.apk`.
+- Admin debug APK built successfully: `build/app/outputs/flutter-apk/app-admin-debug.apk`.
+- `flutter test --no-pub`: passed after the customer/admin flavor changes.
+- `flutter analyze --no-pub`: a completed earlier pass found no compile errors and 44 informational lints. The latest analyzer attempt stalled and was stopped.
+- Supabase migrations 001–007 applied locally. `supabase db lint --local` reports no schema errors and two warnings for unused variables in `admin_confirm_order` and `admin_update_order_status`.
+- Android builds use NDK 28.2.13676358 and CMake 3.22.1. Kotlin incremental compilation is disabled because plugin sources on C: and project sources on D: caused incremental-cache failures.
+- The current build/config/auth checkpoint is committed and pushed to GitHub. No hosted Supabase migrations have been applied.
 
 ## Remaining V1 work
 
-- Finish Android build after the NDK installation.
-- Configure hosted Supabase Phone provider, Telegram bot token/webhook secret/bot URL, and Rafi's initial admin role; validate real customer/admin journeys against the hosted project.
-- Add Firebase Cloud Messaging token registration/delivery, broadcast scheduling/history, per-user daily promotional limits and quiet-hours enforcement. The current inbox reads database notifications only.
-- Complete payment screenshot/image upload, saved addresses/map pin, customer-call history, receipts, admin filters, and documented dashboard/reports/settings.
-- Confirm whether the approved deployment needs a separately installable private Admin App or a role-gated admin experience within the Android app; the current implementation uses the latter.
-- Add end-to-end backend/security tests for revised order acceptance, deposit timing/refunds, RLS, stock idempotence and notification delivery.
+- Configure hosted Supabase Phone provider, Telegram bot token/webhook secret/bot URL, and Rafi's initial admin role; verify live customer/admin journeys.
+- Add Firebase Cloud Messaging token registration/delivery, broadcast templates/scheduling/history, per-user daily promotional limits and quiet-hours enforcement. The current notification inbox reads database notifications only.
+- Complete payment screenshot/image upload, saved addresses/map pin, customer-call history, receipts, admin search/filter, and documented reports/settings.
+- Add end-to-end backend/security tests for revision acceptance, deposit timing/refunds, RLS, stock idempotence and notification delivery.
+- Configure release signing and separate Play Store tracks when the owner is ready to publish.

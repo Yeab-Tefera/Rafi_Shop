@@ -29,6 +29,17 @@ android {
         versionName = flutter.versionName
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("customer") {
+            dimension = "distribution"
+        }
+        create("admin") {
+            dimension = "distribution"
+            applicationIdSuffix = ".admin"
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
