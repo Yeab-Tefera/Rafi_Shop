@@ -19,8 +19,9 @@
 
 ## Validation
 
-- Customer and admin debug APKs built successfully at an earlier checkpoint. A later build timed out during Android resource linking. With reduced Gradle memory and worker settings the customer build succeeded and the admin build is running. These builds may precede the latest source changes.
-- `flutter test --no-pub`: passed with the bulk-pricing, variant and settings changes.
+- Both customer and admin debug APKs built successfully with the latest source and sharing dependencies. Gradle memory and worker settings were reduced after an earlier Android resource timeout.
+- The Windows build pins path_provider_foundation to avoid a native asset hook failure with spaces in the workspace path.
+- `flutter test --no-pub`: passed the customer navigation and bulk-pricing tests with the latest changes.
 - `flutter analyze --no-pub`: a completed earlier pass found no compile errors and 44 informational lints. The latest analyzer attempt stalled and was stopped.
 - Supabase migrations 001–012 applied locally. `supabase db lint --local` reports no schema errors and two warnings for unused variables in `admin_confirm_order` and `admin_update_order_status`.
 - Android builds use NDK 28.2.13676358 and CMake 3.22.1. Kotlin incremental compilation is disabled because plugin sources on C: and project sources on D: caused incremental-cache failures.
