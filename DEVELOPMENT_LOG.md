@@ -13,10 +13,13 @@
 - Added sales summaries and editable revised unit prices. Migrations 009–012 are applied locally and pass schema lint.
 - Added itemized order receipts, payment-not-found recording, admin order filters, profile editing, CSV report copying, price calculation and selected-price adjustments.
 - Added per-product bulk-price tiers, variant products, optional own-stock editing and social link settings. Migrations 013–014 were applied locally. The local bulk-price calculation returned the expected result.
+- Added optional product and category translations, social link visibility and ordering, linked promotional notifications with open counts, postal tracking and admin order details. Migrations 015–017 were applied locally.
+- Added admin settings for the public shop phone and payment account instructions.
+- Added category-wide margin application and shareable receipt images. Migration 018 records list-price snapshots for receipt savings.
 
 ## Validation
 
-- Customer and admin debug APKs built successfully at an earlier checkpoint. A later build timed out during Android resource linking. A fresh build is running with reduced Gradle memory and worker settings.
+- Customer and admin debug APKs built successfully at an earlier checkpoint. A later build timed out during Android resource linking. With reduced Gradle memory and worker settings the customer build succeeded and the admin build is running. These builds may precede the latest source changes.
 - `flutter test --no-pub`: passed with the bulk-pricing, variant and settings changes.
 - `flutter analyze --no-pub`: a completed earlier pass found no compile errors and 44 informational lints. The latest analyzer attempt stalled and was stopped.
 - Supabase migrations 001–012 applied locally. `supabase db lint --local` reports no schema errors and two warnings for unused variables in `admin_confirm_order` and `admin_update_order_status`.
@@ -28,6 +31,6 @@
 - Configure hosted Supabase Phone provider, Telegram bot token/webhook secret/bot URL, and Rafi's initial admin role; verify live customer/admin journeys.
 - Configure Firebase and the scheduled notification worker for live delivery. Guest device broadcasts and notification open counts remain to be implemented.
 - Configure Google Maps for visual pins. Coordinate entry works without a map key.
-- Complete remaining translations, social link visibility/order controls and category-wide margin application.
+- Complete remaining interface translations.
 - Add end-to-end backend/security tests for revision acceptance, deposit timing/refunds, RLS, stock idempotence and notification delivery.
 - Configure release signing and separate Play Store tracks when the owner is ready to publish.
