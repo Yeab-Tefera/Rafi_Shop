@@ -29,3 +29,11 @@ Phone/password sign-in uses the customer phone number and 4–6 digit PIN (Supab
 ## Android applications
 
 The same Flutter/Supabase backend builds two separate Android apps. Build the customer APK with `flutter build apk --debug --flavor customer --dart-define-from-file=.env.local`. Build the private admin APK with `flutter build apk --debug --flavor admin --dart-define=ADMIN_BUILD=true --dart-define-from-file=.env.local`. The admin app only shows the admin sign-in and requires an account with the server-assigned `admin` role.
+
+## Push notifications and maps
+
+The apps read Firebase Android settings from the build environment file. Register both Android package IDs in the same Firebase project and use the matching `FIREBASE_ANDROID_APP_ID` for each flavor. The other settings are `FIREBASE_API_KEY`, `FIREBASE_PROJECT_ID` and `FIREBASE_SENDER_ID`.
+
+The `send-push-notification` Supabase function processes queued notifications and due broadcasts. Configure `FCM_SERVICE_ACCOUNT_JSON` and `PUSH_WEBHOOK_SECRET` as function secrets, deploy the function, and arrange a recurring authenticated invocation using the project's scheduler. Delivery and scheduled broadcasts require this worker to be running. The current implementation registers signed-in devices.
+
+For the map picker, set `maps.apiKey` in the ignored `android/local.properties` and `MAPS_CONFIGURED=true` in the local build environment file. Without a configured map, the app accepts coordinates and written delivery instructions.

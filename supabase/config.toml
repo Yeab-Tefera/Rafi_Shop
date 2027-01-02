@@ -35,3 +35,6 @@ port = 54334
 
 [functions.telegram-webhook]
 verify_jwt = false
+
+[functions.send-push-notification]
+verify_jwt = false

@@ -8,21 +8,24 @@
 - Separate customer and private admin Android flavors. Admin sign-in is role-gated and cannot self-register. Admin workflows cover confirm/reject, revised terms, manual payment verification, refund transfer recording, delivery-state transitions, customer call logging, product editing/availability and category create/rename/reorder/show/hide.
 - Supabase migrations 001–008 for schema/RLS/storage, transactional order operations, revision snapshots, deposit reconciliation, phone profiles, Telegram challenges, full verified-deposit refunds and admin call history.
 - V1 excludes supplier/procurement features, automatic payment verification/transfers, Chapa and SMS reading.
+- Added Firebase client integration, a notification queue and worker, scheduled promotional broadcasts with quiet hours and daily limits, and admin broadcast history.
+- Added receipt and product photo uploads, category filtering, product details, the official logo, saved delivery addresses and map pin selection.
+- Added sales summaries and editable revised unit prices. Migrations 009–012 are applied locally and pass schema lint.
 
 ## Validation
 
-- Current customer debug APK built successfully: `build/app/outputs/flutter-apk/app-customer-debug.apk`.
-- Current admin debug APK built successfully: `build/app/outputs/flutter-apk/app-admin-debug.apk`.
+- Customer and admin debug APKs built successfully before the latest notification, map and image changes. A fresh build of both flavors is in progress.
 - `flutter test --no-pub`: passed after the customer/admin flavor and call-history changes.
 - `flutter analyze --no-pub`: a completed earlier pass found no compile errors and 44 informational lints. The latest analyzer attempt stalled and was stopped.
-- Supabase migrations 001–008 applied locally. `supabase db lint --local` reports no schema errors and two warnings for unused variables in `admin_confirm_order` and `admin_update_order_status`.
+- Supabase migrations 001–012 applied locally. `supabase db lint --local` reports no schema errors and two warnings for unused variables in `admin_confirm_order` and `admin_update_order_status`.
 - Android builds use NDK 28.2.13676358 and CMake 3.22.1. Kotlin incremental compilation is disabled because plugin sources on C: and project sources on D: caused incremental-cache failures.
 - The current build/config/auth checkpoint is committed and pushed to GitHub. No hosted Supabase migrations have been applied.
 
 ## Remaining V1 work
 
 - Configure hosted Supabase Phone provider, Telegram bot token/webhook secret/bot URL, and Rafi's initial admin role; verify live customer/admin journeys.
-- Add Firebase Cloud Messaging token registration/delivery, broadcast templates/scheduling/history, per-user daily promotional limits and quiet-hours enforcement. The current notification inbox reads database notifications only.
-- Complete payment screenshot/image upload, saved addresses/map pin, customer-call history, receipts, admin search/filter, and documented reports/settings.
+- Configure Firebase and the scheduled notification worker for live delivery. Guest device broadcasts and notification open counts remain to be implemented.
+- Configure Google Maps for visual pins. Coordinate entry works without a map key.
+- Complete customer receipts, admin search/filter, report export, pricing helper, profile editing and remaining settings and translations.
 - Add end-to-end backend/security tests for revision acceptance, deposit timing/refunds, RLS, stock idempotence and notification delivery.
 - Configure release signing and separate Play Store tracks when the owner is ready to publish.

@@ -1,6 +1,15 @@
+import 'dart:async';
+
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import 'shop_strings.dart';
 
 const ruby = Color(0xffc61018);
 const ink = Color(0xff0e0605);
@@ -9,9 +18,29 @@ const gold = Color(0xffe9b979);
 bool supabaseConfigured = false;
 const telegramBotUrl = String.fromEnvironment('TELEGRAM_BOT_URL');
 const adminBuild = bool.fromEnvironment('ADMIN_BUILD', defaultValue: false);
+const firebaseAppId = String.fromEnvironment('FIREBASE_ANDROID_APP_ID');
+const firebaseApiKey = String.fromEnvironment('FIREBASE_API_KEY');
+const firebaseProjectId = String.fromEnvironment('FIREBASE_PROJECT_ID');
+const firebaseSenderId = String.fromEnvironment('FIREBASE_SENDER_ID');
+const mapsConfigured = bool.fromEnvironment('MAPS_CONFIGURED');
+bool pushConfigured = false;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (firebaseAppId.isNotEmpty &&
+      firebaseApiKey.isNotEmpty &&
+      firebaseProjectId.isNotEmpty &&
+      firebaseSenderId.isNotEmpty) {
+    await Firebase.initializeApp(
+      options: const FirebaseOptions(
+        apiKey: firebaseApiKey,
+        appId: firebaseAppId,
+        projectId: firebaseProjectId,
+        messagingSenderId: firebaseSenderId,
+      ),
+    );
+    pushConfigured = true;
+  }
   const url = String.fromEnvironment('SUPABASE_URL');
   const key = String.fromEnvironment('SUPABASE_ANON_KEY');
   if (url.isNotEmpty && key.isNotEmpty) {
@@ -63,6 +92,10 @@ class ShopShell extends StatefulWidget {
 
 class _ShopShellState extends State<ShopShell> {
   int tab = 0;
+  String language = 'en';
+  String tr(String text) => shopTranslations[language]?[text] ?? text;
+  String? selectedCategory;
+  String? selectedCategoryName;
   final cart = <String, int>{};
   final cartProducts = <String, Map<String, dynamic>>{};
   final search = TextEditingController();
@@ -70,6 +103,10 @@ class _ShopShellState extends State<ShopShell> {
   final address = TextEditingController();
   bool isAdmin = false;
   int adminSection = 0;
+  StreamSubscription<String>? tokenSubscription;
+  StreamSubscription<RemoteMessage>? messageSubscription;
+  StreamSubscription<RemoteMessage>? openedMessageSubscription;
+  String? pushToken;
   bool get connected => supabaseConfigured;
   SupabaseClient? get db => connected ? Supabase.instance.client : null;
 
@@ -77,6 +114,159 @@ class _ShopShellState extends State<ShopShell> {
   void initState() {
     super.initState();
     _refreshAdmin();
+    _loadLanguage();
+    if (pushConfigured) {
+      _initializePush();
+    }
+  }
+
+  Future<void> _loadLanguage() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('shop_language');
+      if (!mounted) return;
+      if (saved != null && ['en', 'am', 'om'].contains(saved)) {
+        setState(() => language = saved);
+      } else if (!widget.adminBuild) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _chooseLanguage();
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _chooseLanguage() async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Language · ቋንቋ · Afaan'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final option in const [
+              ('en', 'English'),
+              ('am', 'አማርኛ'),
+              ('om', 'Afaan Oromoo'),
+            ])
+              ListTile(
+                title: Text(option.$2),
+                trailing: language == option.$1
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(ctx, option.$1),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    setState(() => language = choice);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('shop_language', choice);
+    } catch (_) {}
+    if (db?.auth.currentUser != null) {
+      try {
+        final profile = await db!
+            .from('profiles')
+            .select('name,promo_opt_in')
+            .eq('id', db!.auth.currentUser!.id)
+            .maybeSingle();
+        if (profile != null)
+          await db!.rpc(
+            'update_my_profile',
+            params: {
+              'p_name': profile['name'],
+              'p_language': choice,
+              'p_promo_opt_in': profile['promo_opt_in'],
+            },
+          );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _initializePush() async {
+    try {
+      final messaging = FirebaseMessaging.instance;
+      await messaging.requestPermission();
+      pushToken = await messaging.getToken();
+      await _registerPushToken();
+      tokenSubscription = messaging.onTokenRefresh.listen((token) {
+        pushToken = token;
+        _registerPushToken();
+      });
+      messageSubscription = FirebaseMessaging.onMessage.listen((message) {
+        if (!mounted) return;
+        final notification = message.notification;
+        if (notification != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '${notification.title ?? 'Rafi Shop'} · ${notification.body ?? ''}',
+              ),
+              action: SnackBarAction(
+                label: 'Inbox',
+                onPressed: _notificationInbox,
+              ),
+            ),
+          );
+        }
+      });
+      openedMessageSubscription = FirebaseMessaging.onMessageOpenedApp.listen(
+        _openPushMessage,
+      );
+      final initial = await messaging.getInitialMessage();
+      if (initial != null && mounted) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _openPushMessage(initial),
+        );
+      }
+    } catch (error) {
+      debugPrint('Push setup unavailable: $error');
+    }
+  }
+
+  Future<void> _registerPushToken() async {
+    final token = pushToken;
+    if (token == null || db?.auth.currentUser == null) return;
+    try {
+      await db!.rpc('register_device_token', params: {'p_token': token});
+    } catch (error) {
+      debugPrint('Push registration unavailable: $error');
+    }
+  }
+
+  Future<void> _openPushMessage(RemoteMessage message) async {
+    final target = message.data['target'];
+    final kind = message.data['kind'];
+    if (!mounted || db?.auth.currentUser == null) return;
+    if (target is String && target.isNotEmpty && kind != 'promo') {
+      try {
+        final order = await db!
+            .from('orders')
+            .select(
+              'id,order_number,status,payment_state,total_birr,current_revision',
+            )
+            .eq('id', target)
+            .maybeSingle();
+        if (order != null && mounted) await _orderDetails(order);
+        return;
+      } catch (error) {
+        debugPrint('Order notification unavailable: $error');
+      }
+    }
+    if (mounted) await _notificationInbox();
+  }
+
+  @override
+  void dispose() {
+    tokenSubscription?.cancel();
+    messageSubscription?.cancel();
+    openedMessageSubscription?.cancel();
+    search.dispose();
+    city.dispose();
+    address.dispose();
+    super.dispose();
   }
 
   Future<void> _refreshAdmin() async {
@@ -106,11 +296,17 @@ class _ShopShellState extends State<ShopShell> {
       appBar: AppBar(
         title: Row(
           children: [
-            const Icon(Icons.auto_awesome, color: ruby),
+            ClipOval(
+              child: Image.asset(
+                'assets/branding/rafi_logo.png',
+                width: 36,
+                height: 36,
+              ),
+            ),
             const SizedBox(width: 8),
-            const Text(
-              'Rafi Shop',
-              style: TextStyle(fontWeight: FontWeight.w800),
+            Text(
+              tr('Rafi Shop'),
+              style: const TextStyle(fontWeight: FontWeight.w800),
             ),
           ],
         ),
@@ -121,7 +317,7 @@ class _ShopShellState extends State<ShopShell> {
             icon: const Icon(Icons.notifications_outlined),
           ),
           IconButton(
-            onPressed: () => setState(() => tab = 3),
+            onPressed: () => setState(() => tab = 4),
             icon: const Icon(Icons.person_outline),
           ),
           const SizedBox(width: 8),
@@ -136,13 +332,13 @@ class _ShopShellState extends State<ShopShell> {
               selectedIndex: tab,
               onDestinationSelected: (i) => setState(() => tab = i),
               destinations: [
-                const NavigationDestination(
-                  icon: Icon(Icons.home_outlined),
-                  label: 'Home',
+                NavigationDestination(
+                  icon: const Icon(Icons.home_outlined),
+                  label: tr('Home'),
                 ),
-                const NavigationDestination(
-                  icon: Icon(Icons.grid_view_outlined),
-                  label: 'Shop',
+                NavigationDestination(
+                  icon: const Icon(Icons.grid_view_outlined),
+                  label: tr('Shop'),
                 ),
                 NavigationDestination(
                   icon: Badge(
@@ -150,15 +346,15 @@ class _ShopShellState extends State<ShopShell> {
                     label: Text('${cart.values.fold<int>(0, (a, b) => a + b)}'),
                     child: const Icon(Icons.shopping_bag_outlined),
                   ),
-                  label: 'Cart',
+                  label: tr('Cart'),
                 ),
-                const NavigationDestination(
-                  icon: Icon(Icons.receipt_long_outlined),
-                  label: 'Orders',
+                NavigationDestination(
+                  icon: const Icon(Icons.receipt_long_outlined),
+                  label: tr('Orders'),
                 ),
-                const NavigationDestination(
-                  icon: Icon(Icons.person_outline),
-                  label: 'Account',
+                NavigationDestination(
+                  icon: const Icon(Icons.person_outline),
+                  label: tr('Account'),
                 ),
                 if (isAdmin)
                   const NavigationDestination(
@@ -217,7 +413,7 @@ class _ShopShellState extends State<ShopShell> {
         controller: search,
         onSubmitted: (_) => setState(() => tab = 1),
         decoration: InputDecoration(
-          hintText: 'Search products',
+          hintText: tr('Search products'),
           prefixIcon: const Icon(Icons.search),
           suffixIcon: IconButton(
             onPressed: () {
@@ -251,7 +447,12 @@ class _ShopShellState extends State<ShopShell> {
                 .map(
                   (r) => ActionChip(
                     label: Text('${r['name']}'),
-                    onPressed: () => setState(() => tab = 1),
+                    onPressed: () => setState(() {
+                      selectedCategory = r['id'] as String;
+                      selectedCategoryName = r['name'] as String;
+                      search.clear();
+                      tab = 1;
+                    }),
                   ),
                 )
                 .toList(),
@@ -271,11 +472,22 @@ class _ShopShellState extends State<ShopShell> {
       TextField(
         controller: search,
         onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(
-          hintText: 'Search products',
-          prefixIcon: Icon(Icons.search),
+        decoration: InputDecoration(
+          hintText: tr('Search products'),
+          prefixIcon: const Icon(Icons.search),
         ),
       ),
+      if (selectedCategory != null)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: InputChip(
+            label: Text(selectedCategoryName ?? 'Category'),
+            onDeleted: () => setState(() {
+              selectedCategory = null;
+              selectedCategoryName = null;
+            }),
+          ),
+        ),
       const SizedBox(height: 16),
       products(),
     ],
@@ -283,7 +495,11 @@ class _ShopShellState extends State<ShopShell> {
 
   Widget products({bool featured = false}) =>
       FutureBuilder<List<Map<String, dynamic>>>(
-        future: fetchProducts(featured: featured, query: search.text),
+        future: fetchProducts(
+          featured: featured,
+          query: search.text,
+          category: featured ? null : selectedCategory,
+        ),
         builder: (c, s) {
           if (s.connectionState == ConnectionState.waiting) {
             return const Center(
@@ -332,63 +548,127 @@ class _ShopShellState extends State<ShopShell> {
         borderRadius: BorderRadius.circular(18),
         side: const BorderSide(color: Color(0xffead9c1)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Container(
-              width: double.infinity,
-              color: const Color(0xfff4dfc3),
-              child: p['image_path'] == null
-                  ? const Icon(
-                      Icons.shopping_bag_outlined,
-                      size: 46,
-                      color: Color(0xffb89571),
-                    )
-                  : Image.network(
-                      db!.storage
-                          .from('product-images')
-                          .getPublicUrl(p['image_path']),
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) =>
-                          const Icon(Icons.image_not_supported_outlined),
-                    ),
+      child: InkWell(
+        onTap: () => _productDetails(p),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                color: const Color(0xfff4dfc3),
+                child: p['image_path'] == null
+                    ? const Icon(
+                        Icons.shopping_bag_outlined,
+                        size: 46,
+                        color: Color(0xffb89571),
+                      )
+                    : Image.network(
+                        db!.storage
+                            .from('product-images')
+                            .getPublicUrl(p['image_path']),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) =>
+                            const Icon(Icons.image_not_supported_outlined),
+                      ),
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(11, 9, 11, 0),
-            child: Text(
-              p['name'] as String,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w600),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(11, 9, 11, 0),
+              child: Text(
+                p['name'] as String,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(11, 4, 4, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${p['price_birr']} birr',
-                    style: const TextStyle(
-                      color: ruby,
-                      fontWeight: FontWeight.bold,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(11, 4, 4, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${p['price_birr']} birr',
+                      style: const TextStyle(
+                        color: ruby,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () {
-                    setState(() {
-                      cart[id] = (cart[id] ?? 0) + 1;
-                      cartProducts[id] = p;
-                    });
-                  },
-                  icon: const Icon(Icons.add_circle, color: ruby),
-                ),
-              ],
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      setState(() {
+                        cart[id] = (cart[id] ?? 0) + 1;
+                        cartProducts[id] = p;
+                      });
+                    },
+                    icon: const Icon(Icons.add_circle, color: ruby),
+                  ),
+                ],
+              ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _productDetails(Map<String, dynamic> product) async {
+    Map<String, dynamic> details = product;
+    try {
+      if (db != null)
+        details = await db!
+            .from('products')
+            .select('id,name,description,price_birr,image_path')
+            .eq('id', product['id'])
+            .single();
+    } catch (_) {}
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(details['name'] as String),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (details['image_path'] != null && db != null)
+                Image.network(
+                  db!.storage
+                      .from('product-images')
+                      .getPublicUrl(details['image_path'] as String),
+                  height: 220,
+                  fit: BoxFit.contain,
+                ),
+              Text(
+                '${details['price_birr']} birr',
+                style: const TextStyle(
+                  color: ruby,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              Text(details['description'] as String? ?? ''),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Close')),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              final id = details['id'] as String;
+              setState(() {
+                cart[id] = (cart[id] ?? 0) + 1;
+                cartProducts[id] = details;
+              });
+              Navigator.pop(ctx);
+            },
+            icon: const Icon(Icons.add_shopping_cart),
+            label: Text(tr('Add to cart')),
           ),
         ],
       ),
@@ -471,25 +751,78 @@ class _ShopShellState extends State<ShopShell> {
     }
     final selected = <String, int>{...cart};
     var option = 'call_confirm';
+    LatLng? location;
+    List<Map<String, dynamic>> savedAddresses = [];
+    try {
+      savedAddresses = await db!
+          .from('addresses')
+          .select('id,label,city,description,latitude,longitude')
+          .eq('user_id', db!.auth.currentUser!.id)
+          .order('created_at', ascending: false);
+    } catch (_) {}
     if (!mounted) return;
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialog) => AlertDialog(
-          title: const Text('Submit order'),
+          title: Text(tr('Submit order')),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (savedAddresses.isNotEmpty)
+                  DropdownButtonFormField<String>(
+                    decoration: const InputDecoration(
+                      labelText: 'Saved address',
+                    ),
+                    items: savedAddresses
+                        .map(
+                          (a) => DropdownMenuItem(
+                            value: a['id'] as String,
+                            child: Text(
+                              a['label'] as String? ??
+                                  a['description'] as String,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (id) {
+                      final a = savedAddresses.firstWhere((a) => a['id'] == id);
+                      setDialog(() {
+                        city.text = a['city'] as String;
+                        address.text = a['description'] as String;
+                        location =
+                            a['latitude'] != null && a['longitude'] != null
+                            ? LatLng(
+                                (a['latitude'] as num).toDouble(),
+                                (a['longitude'] as num).toDouble(),
+                              )
+                            : null;
+                      });
+                    },
+                  ),
                 TextField(
                   controller: city,
-                  decoration: const InputDecoration(labelText: 'City'),
+                  decoration: InputDecoration(labelText: tr('City')),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: address,
                   decoration: const InputDecoration(
                     labelText: 'Address or area (optional)',
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final point = await _pickLocation(location);
+                    if (ctx.mounted && point != null)
+                      setDialog(() => location = point);
+                  },
+                  icon: const Icon(Icons.location_on_outlined),
+                  label: Text(
+                    location == null
+                        ? 'Add delivery pin'
+                        : 'Delivery pin selected',
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -515,7 +848,7 @@ class _ShopShellState extends State<ShopShell> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('Back'),
+              child: Text(tr('Back')),
             ),
             FilledButton(
               onPressed: () async {
@@ -525,8 +858,8 @@ class _ShopShellState extends State<ShopShell> {
                     params: {
                       'p_city': city.text,
                       'p_address': address.text,
-                      'p_lat': null,
-                      'p_lng': null,
+                      'p_lat': location?.latitude,
+                      'p_lng': location?.longitude,
                       'p_payment_option': option,
                       'p_items': selected.entries
                           .map(
@@ -554,12 +887,238 @@ class _ShopShellState extends State<ShopShell> {
                   );
                 }
               },
-              child: const Text('Submit order'),
+              child: Text(tr('Submit order')),
             ),
           ],
         ),
       ),
     );
+  }
+
+  Future<LatLng?> _pickLocation(LatLng? initial) async {
+    var point = initial ?? const LatLng(9.03, 38.74);
+    if (mapsConfigured) {
+      return showDialog<LatLng>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, refresh) => AlertDialog(
+            title: const Text('Place delivery pin'),
+            content: SizedBox(
+              width: 500,
+              height: 380,
+              child: GoogleMap(
+                initialCameraPosition: CameraPosition(target: point, zoom: 13),
+                markers: {
+                  Marker(markerId: const MarkerId('delivery'), position: point),
+                },
+                onTap: (value) => refresh(() => point = value),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(tr('Cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, point),
+                child: const Text('Use pin'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final lat = TextEditingController(text: initial?.latitude.toString());
+    final lng = TextEditingController(text: initial?.longitude.toString());
+    final result = await showDialog<LatLng>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delivery coordinates'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: lat,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+                signed: true,
+              ),
+              decoration: const InputDecoration(labelText: 'Latitude'),
+            ),
+            TextField(
+              controller: lng,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+                signed: true,
+              ),
+              decoration: const InputDecoration(labelText: 'Longitude'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Cancel')),
+          ),
+          FilledButton(
+            onPressed: () {
+              final a = double.tryParse(lat.text),
+                  b = double.tryParse(lng.text);
+              if (a != null && b != null && a.abs() <= 90 && b.abs() <= 180)
+                Navigator.pop(ctx, LatLng(a, b));
+            },
+            child: const Text('Use pin'),
+          ),
+        ],
+      ),
+    );
+    lat.dispose();
+    lng.dispose();
+    return result;
+  }
+
+  Future<void> _manageAddresses() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Saved addresses'),
+        content: SizedBox(
+          width: 440,
+          height: 360,
+          child: FutureBuilder<List<Map<String, dynamic>>>(
+            future: db!
+                .from('addresses')
+                .select('id,label,city,description,latitude,longitude')
+                .eq('user_id', db!.auth.currentUser!.id)
+                .order('created_at', ascending: false),
+            builder: (ctx, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting)
+                return const Center(child: CircularProgressIndicator());
+              if (snapshot.hasError)
+                return const Text('Addresses are unavailable.');
+              final rows = snapshot.data ?? [];
+              if (rows.isEmpty) return const Text('No saved addresses yet.');
+              return ListView(
+                children: rows
+                    .map(
+                      (a) => ListTile(
+                        title: Text(
+                          a['label'] as String? ?? a['city'] as String,
+                        ),
+                        subtitle: Text(a['description'] as String),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            await db!
+                                .from('addresses')
+                                .delete()
+                                .eq('id', a['id']);
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (mounted) _manageAddresses();
+                          },
+                        ),
+                      ),
+                    )
+                    .toList(),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Close')),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _addAddress();
+            },
+            child: const Text('Add address'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _addAddress() async {
+    final label = TextEditingController(),
+        town = TextEditingController(text: 'Addis Ababa'),
+        detail = TextEditingController();
+    LatLng? point;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Save delivery address'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: label,
+                  decoration: const InputDecoration(
+                    labelText: 'Label, e.g. Home',
+                  ),
+                ),
+                TextField(
+                  controller: town,
+                  decoration: InputDecoration(labelText: tr('City')),
+                ),
+                TextField(
+                  controller: detail,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Area and landmark',
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final picked = await _pickLocation(point);
+                    if (ctx.mounted && picked != null)
+                      refresh(() => point = picked);
+                  },
+                  icon: const Icon(Icons.location_on_outlined),
+                  label: Text(point == null ? 'Add map pin' : 'Pin selected'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Cancel')),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (town.text.trim().isEmpty || detail.text.trim().isEmpty)
+                  return;
+                try {
+                  await db!.from('addresses').insert({
+                    'user_id': db!.auth.currentUser!.id,
+                    'label': label.text.trim(),
+                    'city': town.text.trim(),
+                    'description': detail.text.trim(),
+                    'latitude': point?.latitude,
+                    'longitude': point?.longitude,
+                  });
+                  if (ctx.mounted) Navigator.pop(ctx);
+                } catch (e) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(content: Text('Could not save address: $e')),
+                    );
+                }
+              },
+              child: Text(tr('Save')),
+            ),
+          ],
+        ),
+      ),
+    );
+    label.dispose();
+    town.dispose();
+    detail.dispose();
   }
 
   Widget orders() {
@@ -642,9 +1201,7 @@ class _ShopShellState extends State<ShopShell> {
               children: [
                 Text('Order status: ${order['status']}'),
                 Text('Payment status: ${order['payment_state']}'),
-                Text(
-                  'Total: ${revision?['proposed_total_birr'] ?? order['total_birr']} birr',
-                ),
+                Text('Current total: ${order['total_birr']} birr'),
                 if (revision != null) ...[
                   const SizedBox(height: 14),
                   const Text(
@@ -652,6 +1209,14 @@ class _ShopShellState extends State<ShopShell> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   Text(revision['reason'] as String),
+                  Text(
+                    'Proposed total: ${revision['proposed_total_birr']} birr',
+                  ),
+                  for (final item
+                      in (revision['proposed_items'] as List? ?? []))
+                    Text(
+                      '${item['name'] ?? 'Item'} · ${item['quantity']} × ${item['unit_price_birr']} birr',
+                    ),
                   Text(
                     'Revision ${revision['revision_no']} · ${revision['status']}',
                   ),
@@ -664,7 +1229,7 @@ class _ShopShellState extends State<ShopShell> {
                             Navigator.pop(ctx);
                             await _respondToRevision(orderId, revisionNo, true);
                           },
-                          child: const Text('Accept'),
+                          child: Text(tr('Accept')),
                         ),
                         OutlinedButton(
                           onPressed: () async {
@@ -675,7 +1240,7 @@ class _ShopShellState extends State<ShopShell> {
                               false,
                             );
                           },
-                          child: const Text('Decline'),
+                          child: Text(tr('Decline')),
                         ),
                       ],
                     ),
@@ -711,7 +1276,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Close'),
+            child: Text(tr('Close')),
           ),
         ],
       ),
@@ -741,9 +1306,34 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
+  Future<String> _uploadImage(
+    XFile image,
+    String bucket, {
+    String prefix = 'image',
+  }) async {
+    final bytes = await image.readAsBytes();
+    if (bytes.length > 10 * 1024 * 1024)
+      throw Exception('Image must be under 10 MB.');
+    final extension = image.name.toLowerCase().split('.').last;
+    final mime = switch (extension) {
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      _ => throw Exception('Choose a JPEG, PNG or WebP image.'),
+    };
+    final userId = db!.auth.currentUser!.id;
+    final path =
+        '$userId/$prefix-${DateTime.now().microsecondsSinceEpoch}.$extension';
+    await db!.storage
+        .from(bucket)
+        .uploadBinary(path, bytes, fileOptions: FileOptions(contentType: mime));
+    return path;
+  }
+
   Future<void> _submitDeposit(String orderId) async {
     final reference = TextEditingController();
     var method = 'telebirr';
+    XFile? evidence;
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -769,6 +1359,24 @@ class _ShopShellState extends State<ShopShell> {
                   hintText: 'Enter the reference from your receipt',
                 ),
               ),
+              TextButton.icon(
+                onPressed: () async {
+                  final picked = await ImagePicker().pickImage(
+                    source: ImageSource.gallery,
+                    maxWidth: 1800,
+                    maxHeight: 1800,
+                    imageQuality: 85,
+                  );
+                  if (ctx.mounted && picked != null)
+                    refresh(() => evidence = picked);
+                },
+                icon: const Icon(Icons.attach_file),
+                label: Text(
+                  evidence == null
+                      ? 'Attach receipt image'
+                      : 'Receipt image selected',
+                ),
+              ),
               const Padding(
                 padding: EdgeInsets.only(top: 12),
                 child: Text(
@@ -780,19 +1388,27 @@ class _ShopShellState extends State<ShopShell> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('Back'),
+              child: Text(tr('Back')),
             ),
             FilledButton(
               onPressed: () async {
-                if (reference.text.trim().isEmpty) return;
+                if (reference.text.trim().isEmpty && evidence == null) return;
                 try {
+                  String? evidencePath;
+                  if (evidence != null) {
+                    evidencePath = await _uploadImage(
+                      evidence!,
+                      'payment-evidence',
+                      prefix: orderId,
+                    );
+                  }
                   await db!.rpc(
                     'submit_deposit',
                     params: {
                       'p_order': orderId,
                       'p_method': method,
                       'p_reference': reference.text.trim(),
-                      'p_evidence_path': null,
+                      'p_evidence_path': evidencePath,
                     },
                   );
                   if (!ctx.mounted) return;
@@ -829,7 +1445,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () async {
@@ -866,7 +1482,7 @@ class _ShopShellState extends State<ShopShell> {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Notifications'),
+        title: Text(tr('Notifications')),
         content: SizedBox(
           width: 440,
           height: 420,
@@ -931,7 +1547,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Close'),
+            child: Text(tr('Close')),
           ),
         ],
       ),
@@ -979,7 +1595,7 @@ class _ShopShellState extends State<ShopShell> {
         FilledButton.icon(
           onPressed: authDialog,
           icon: const Icon(Icons.lock_open),
-          label: const Text('Sign in or create account'),
+          label: Text(tr('Sign in or create account')),
         ),
       ] else ...[
         ListTile(
@@ -1044,6 +1660,14 @@ class _ShopShellState extends State<ShopShell> {
         ),
         OutlinedButton(
           onPressed: () async {
+            if (pushToken != null) {
+              try {
+                await db!.rpc(
+                  'unregister_device_token',
+                  params: {'p_token': pushToken},
+                );
+              } catch (_) {}
+            }
             await db!.auth.signOut();
             if (mounted)
               setState(() {
@@ -1051,7 +1675,17 @@ class _ShopShellState extends State<ShopShell> {
                 tab = 0;
               });
           },
-          child: const Text('Sign out'),
+          child: Text(tr('Sign out')),
+        ),
+        OutlinedButton.icon(
+          onPressed: _manageAddresses,
+          icon: const Icon(Icons.location_on_outlined),
+          label: Text(tr('Saved addresses')),
+        ),
+        OutlinedButton.icon(
+          onPressed: _chooseLanguage,
+          icon: const Icon(Icons.language),
+          label: Text(tr('Language')),
         ),
       ],
       const SizedBox(height: 18),
@@ -1152,6 +1786,16 @@ class _ShopShellState extends State<ShopShell> {
         padding: const EdgeInsets.all(16),
         children: [
           sectionTitle('Orders'),
+          OutlinedButton.icon(
+            onPressed: _broadcasts,
+            icon: const Icon(Icons.campaign_outlined),
+            label: const Text('Promotional broadcasts'),
+          ),
+          OutlinedButton.icon(
+            onPressed: _salesReport,
+            icon: const Icon(Icons.bar_chart),
+            label: const Text('Sales report'),
+          ),
           const SizedBox(height: 12),
           if (rows.isEmpty)
             infoCard('Admin orders', 'New customer orders will appear here.'),
@@ -1461,7 +2105,9 @@ class _ShopShellState extends State<ShopShell> {
   Widget adminProducts() => FutureBuilder<List<Map<String, dynamic>>>(
     future: db!
         .from('products')
-        .select('id,name,price_birr,active,category_id')
+        .select(
+          'id,name,description,price_birr,active,category_id,image_path,featured',
+        )
         .order('created_at', ascending: false),
     builder: (context, snapshot) {
       if (snapshot.connectionState == ConnectionState.waiting)
@@ -1521,7 +2167,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
+            child: Text(tr('Cancel')),
           ),
           FilledButton(
             onPressed: () async {
@@ -1548,7 +2194,7 @@ class _ShopShellState extends State<ShopShell> {
                   );
               }
             },
-            child: const Text('Save'),
+            child: Text(tr('Save')),
           ),
         ],
       ),
@@ -1617,70 +2263,125 @@ class _ShopShellState extends State<ShopShell> {
     final price = TextEditingController(
       text: existing == null ? '' : existing['price_birr'].toString(),
     );
-    final description = TextEditingController();
+    final description = TextEditingController(
+      text: existing?['description'] as String? ?? '',
+    );
+    XFile? image;
+    String? categoryId = existing?['category_id'] as String?;
+    bool featured = existing?['featured'] as bool? ?? false;
+    final categories = await fetchCategories();
+    if (!mounted) return;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(existing == null ? 'Add product' : 'Edit product'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: name,
-                decoration: const InputDecoration(labelText: 'Product name'),
-              ),
-              TextField(
-                controller: price,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Price in birr'),
-              ),
-              TextField(
-                controller: description,
-                decoration: const InputDecoration(labelText: 'Description'),
-              ),
-            ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: Text(existing == null ? 'Add product' : 'Edit product'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: name,
+                  decoration: const InputDecoration(labelText: 'Product name'),
+                ),
+                TextField(
+                  controller: price,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Price in birr'),
+                ),
+                TextField(
+                  controller: description,
+                  decoration: const InputDecoration(labelText: 'Description'),
+                ),
+                DropdownButtonFormField<String>(
+                  initialValue: categories.any((c) => c['id'] == categoryId)
+                      ? categoryId
+                      : null,
+                  decoration: const InputDecoration(labelText: 'Category'),
+                  items: categories
+                      .map(
+                        (c) => DropdownMenuItem(
+                          value: c['id'] as String,
+                          child: Text(c['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) => refresh(() => categoryId = value),
+                ),
+                SwitchListTile(
+                  title: const Text('Feature on home'),
+                  value: featured,
+                  onChanged: (value) => refresh(() => featured = value),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final picked = await ImagePicker().pickImage(
+                      source: ImageSource.gallery,
+                      maxWidth: 1800,
+                      maxHeight: 1800,
+                      imageQuality: 85,
+                    );
+                    if (ctx.mounted && picked != null)
+                      refresh(() => image = picked);
+                  },
+                  icon: const Icon(Icons.photo_library_outlined),
+                  label: Text(
+                    image == null ? 'Choose product photo' : 'Photo selected',
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final amount = int.tryParse(price.text);
-              if (name.text.trim().isEmpty || amount == null || amount < 0)
-                return;
-              try {
-                final fields = {
-                  'name': name.text.trim(),
-                  'description': description.text.trim(),
-                  'price_birr': amount,
-                };
-                if (existing == null) {
-                  await db!.from('products').insert(fields);
-                } else {
-                  await db!
-                      .from('products')
-                      .update(fields)
-                      .eq('id', existing['id']);
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Cancel')),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final amount = int.tryParse(price.text);
+                if (name.text.trim().isEmpty || amount == null || amount < 0)
+                  return;
+                try {
+                  final fields = {
+                    'name': name.text.trim(),
+                    'description': description.text.trim(),
+                    'price_birr': amount,
+                    'category_id': categoryId,
+                    'featured': featured,
+                    if (image != null)
+                      'image_path': await _uploadImage(
+                        image!,
+                        'product-images',
+                      ),
+                  };
+                  if (existing == null) {
+                    await db!.from('products').insert(fields);
+                  } else {
+                    await db!
+                        .from('products')
+                        .update(fields)
+                        .eq('id', existing['id']);
+                  }
+                  if (!ctx.mounted) return;
+                  Navigator.pop(ctx);
+                  setState(() {});
+                } catch (e) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(content: Text('Could not save product: $e')),
+                    );
                 }
-                if (!ctx.mounted) return;
-                Navigator.pop(ctx);
-                setState(() {});
-              } catch (e) {
-                if (ctx.mounted)
-                  ScaffoldMessenger.of(ctx).showSnackBar(
-                    SnackBar(content: Text('Could not save product: $e')),
-                  );
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
+              },
+              child: Text(tr('Save')),
+            ),
+          ],
+        ),
       ),
     );
+    name.dispose();
+    price.dispose();
+    description.dispose();
   }
 
   Future<void> _adminAction(
@@ -1707,6 +2408,307 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
+  Future<void> _salesReport() async {
+    var days = 7;
+    Future<dynamic> load() {
+      final now = DateTime.now();
+      final start = DateTime(
+        now.year,
+        now.month,
+        now.day,
+      ).subtract(Duration(days: days - 1));
+      return db!.rpc(
+        'admin_sales_summary',
+        params: {
+          'p_from': start.toUtc().toIso8601String(),
+          'p_to': now.toUtc().toIso8601String(),
+        },
+      );
+    }
+
+    var report = load();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Sales report'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<int>(
+                    initialValue: days,
+                    items: const [
+                      DropdownMenuItem(value: 1, child: Text('Today')),
+                      DropdownMenuItem(value: 7, child: Text('Last 7 days')),
+                      DropdownMenuItem(value: 30, child: Text('Last 30 days')),
+                    ],
+                    onChanged: (value) {
+                      if (value != null)
+                        refresh(() {
+                          days = value;
+                          report = load();
+                        });
+                    },
+                  ),
+                  FutureBuilder<dynamic>(
+                    future: report,
+                    builder: (ctx, snapshot) {
+                      if (snapshot.connectionState == ConnectionState.waiting)
+                        return const CircularProgressIndicator();
+                      if (snapshot.hasError)
+                        return const Text('Report unavailable.');
+                      final data = snapshot.data as Map<String, dynamic>? ?? {};
+                      return Column(
+                        children: [
+                          ListTile(
+                            title: const Text('Completed sales'),
+                            trailing: Text(
+                              '${data['completed_sales_birr'] ?? 0} birr',
+                            ),
+                          ),
+                          ListTile(
+                            title: const Text('Average order'),
+                            trailing: Text(
+                              '${data['average_order_birr'] ?? 0} birr',
+                            ),
+                          ),
+                          ListTile(
+                            title: const Text('Refunds paid'),
+                            trailing: Text(
+                              '${data['refunds_paid_birr'] ?? 0} birr',
+                            ),
+                          ),
+                          ListTile(
+                            title: const Text('Own stock retail value'),
+                            trailing: Text(
+                              '${data['own_stock_retail_value_birr'] ?? 0} birr',
+                            ),
+                          ),
+                          for (final key in [
+                            'orders',
+                            'pending',
+                            'confirmed',
+                            'out_for_delivery',
+                            'completed',
+                            'failed_delivery',
+                            'rejected',
+                            'cancelled',
+                          ])
+                            ListTile(
+                              title: Text(key.replaceAll('_', ' ')),
+                              trailing: Text('${data[key] ?? 0}'),
+                            ),
+                          for (final section in [
+                            'top_items',
+                            'top_customers',
+                            'rejection_reasons',
+                          ]) ...[
+                            const Divider(),
+                            Text(
+                              section.replaceAll('_', ' '),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            for (final row in (data[section] as List? ?? []))
+                              ListTile(
+                                title: Text(
+                                  '${row['name'] ?? row['reason'] ?? ''}',
+                                ),
+                                trailing: Text(
+                                  '${row['quantity'] ?? row['total_birr'] ?? row['count'] ?? 0}',
+                                ),
+                              ),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Close')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _broadcasts() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Promotional broadcasts'),
+        content: SizedBox(
+          width: 440,
+          height: 400,
+          child: FutureBuilder<List<Map<String, dynamic>>>(
+            future: db!
+                .from('notification_broadcasts')
+                .select('title,scheduled_at,processed_at,recipient_count')
+                .order('created_at', ascending: false),
+            builder: (ctx, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting)
+                return const Center(child: CircularProgressIndicator());
+              if (snapshot.hasError)
+                return const Text('Broadcast history is unavailable.');
+              final rows = snapshot.data ?? [];
+              if (rows.isEmpty)
+                return const Text('No broadcasts scheduled yet.');
+              return ListView(
+                children: rows
+                    .map(
+                      (row) => ListTile(
+                        title: Text(row['title'] as String),
+                        subtitle: Text(
+                          '${row['scheduled_at']} · ${row['processed_at'] == null ? 'Scheduled' : 'Processed for ${row['recipient_count']} accounts'}',
+                        ),
+                      ),
+                    )
+                    .toList(),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Close')),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _composeBroadcast();
+            },
+            child: const Text('Compose'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _composeBroadcast() async {
+    final title = TextEditingController(), body = TextEditingController();
+    var language = 'all';
+    DateTime? scheduled;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Compose broadcast'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: title,
+                  decoration: const InputDecoration(labelText: 'Title'),
+                ),
+                TextField(
+                  controller: body,
+                  maxLines: 3,
+                  decoration: const InputDecoration(labelText: 'Message'),
+                ),
+                DropdownButtonFormField<String>(
+                  initialValue: language,
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'all',
+                      child: Text('All languages'),
+                    ),
+                    DropdownMenuItem(value: 'en', child: Text('English')),
+                    DropdownMenuItem(value: 'am', child: Text('Amharic')),
+                    DropdownMenuItem(value: 'om', child: Text('Afaan Oromo')),
+                  ],
+                  onChanged: (value) =>
+                      refresh(() => language = value ?? 'all'),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final date = await showDatePicker(
+                      context: ctx,
+                      firstDate: DateTime.now(),
+                      lastDate: DateTime.now().add(const Duration(days: 365)),
+                      initialDate: DateTime.now(),
+                    );
+                    if (date == null || !ctx.mounted) return;
+                    final time = await showTimePicker(
+                      context: ctx,
+                      initialTime: TimeOfDay.now(),
+                    );
+                    if (time == null || !ctx.mounted) return;
+                    refresh(
+                      () => scheduled = DateTime(
+                        date.year,
+                        date.month,
+                        date.day,
+                        time.hour,
+                        time.minute,
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.schedule),
+                  label: Text(scheduled?.toString() ?? 'Send when eligible'),
+                ),
+                const Text(
+                  'Promotions respect opt-out, the daily limit and quiet hours.',
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Cancel')),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (title.text.trim().isEmpty || body.text.trim().isEmpty)
+                  return;
+                try {
+                  await db!.rpc(
+                    'admin_schedule_broadcast',
+                    params: {
+                      'p_title': title.text.trim(),
+                      'p_body': body.text.trim(),
+                      'p_language': language == 'all' ? null : language,
+                      'p_scheduled_at': (scheduled ?? DateTime.now())
+                          .toUtc()
+                          .toIso8601String(),
+                    },
+                  );
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted)
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Broadcast scheduled.')),
+                    );
+                } catch (e) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      SnackBar(
+                        content: Text('Could not schedule broadcast: $e'),
+                      ),
+                    );
+                }
+              },
+              child: const Text('Schedule'),
+            ),
+          ],
+        ),
+      ),
+    );
+    title.dispose();
+    body.dispose();
+  }
+
   Future<void> _adminStatusWithReason(String orderId, String nextStatus) async {
     final reason = TextEditingController();
     await showDialog<void>(
@@ -1720,7 +2722,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () {
@@ -1781,7 +2783,7 @@ class _ShopShellState extends State<ShopShell> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
+              child: Text(tr('Cancel')),
             ),
             FilledButton(
               onPressed: () async {
@@ -1827,7 +2829,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () {
@@ -1849,13 +2851,17 @@ class _ShopShellState extends State<ShopShell> {
   Future<void> _proposeOrderRevision(String orderId) async {
     final items = await db!
         .from('order_items')
-        .select('product_id,name_snapshot,quantity')
+        .select('product_id,name_snapshot,quantity,unit_price_birr')
         .eq('order_id', orderId);
     if (items.isEmpty || !mounted) return;
     final reason = TextEditingController();
     final quantities = [
       for (final item in items)
         TextEditingController(text: '${item['quantity']}'),
+    ];
+    final prices = [
+      for (final item in items)
+        TextEditingController(text: '${item['unit_price_birr']}'),
     ];
     await showDialog<void>(
       context: context,
@@ -1877,18 +2883,29 @@ class _ShopShellState extends State<ShopShell> {
                 ...items.indexed.map(
                   (entry) => Padding(
                     padding: const EdgeInsets.only(bottom: 8),
-                    child: TextField(
-                      controller: quantities[entry.$1],
-                      keyboardType: TextInputType.number,
-                      decoration: InputDecoration(
-                        labelText:
-                            '${entry.$2['name_snapshot']} · quantity (0 removes item)',
-                      ),
+                    child: Column(
+                      children: [
+                        TextField(
+                          controller: quantities[entry.$1],
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            labelText:
+                                '${entry.$2['name_snapshot']} · quantity (0 removes item)',
+                          ),
+                        ),
+                        TextField(
+                          controller: prices[entry.$1],
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Revised unit price in birr',
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
                 const Text(
-                  'Current catalog prices will be used. The customer must accept before confirmation.',
+                  'The customer must accept these prices before confirmation.',
                 ),
               ],
             ),
@@ -1897,7 +2914,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () async {
@@ -1905,11 +2922,18 @@ class _ShopShellState extends State<ShopShell> {
               final proposed = <Map<String, dynamic>>[];
               for (var i = 0; i < items.length; i++) {
                 final quantity = int.tryParse(quantities[i].text);
-                if (quantity == null || quantity < 0 || quantity > 99) return;
+                final price = int.tryParse(prices[i].text);
+                if (quantity == null ||
+                    quantity < 0 ||
+                    quantity > 99 ||
+                    price == null ||
+                    price < 0)
+                  return;
                 if (quantity > 0 && items[i]['product_id'] != null)
                   proposed.add({
                     'product_id': items[i]['product_id'],
                     'quantity': quantity,
+                    'unit_price_birr': price,
                   });
               }
               if (proposed.isEmpty) return;
@@ -1941,6 +2965,9 @@ class _ShopShellState extends State<ShopShell> {
     for (final controller in quantities) {
       controller.dispose();
     }
+    for (final controller in prices) {
+      controller.dispose();
+    }
   }
 
   Future<void> _verifyDeposit(String paymentId) async {
@@ -1959,7 +2986,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () {
@@ -2020,7 +3047,7 @@ class _ShopShellState extends State<ShopShell> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Back'),
+            child: Text(tr('Back')),
           ),
           FilledButton(
             onPressed: () {
@@ -2069,7 +3096,7 @@ class _ShopShellState extends State<ShopShell> {
         phone = TextEditingController(),
         pin = TextEditingController();
     var registering = false;
-    var language = 'en';
+    var language = this.language;
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -2085,7 +3112,7 @@ class _ShopShellState extends State<ShopShell> {
                   TextField(
                     controller: name,
                     textCapitalization: TextCapitalization.words,
-                    decoration: const InputDecoration(labelText: 'Your name'),
+                    decoration: InputDecoration(labelText: tr('Your name')),
                   ),
                   const SizedBox(height: 8),
                 ],
@@ -2108,7 +3135,7 @@ class _ShopShellState extends State<ShopShell> {
                 if (registering)
                   DropdownButtonFormField<String>(
                     initialValue: language,
-                    decoration: const InputDecoration(labelText: 'Language'),
+                    decoration: InputDecoration(labelText: tr('Language')),
                     items: const [
                       DropdownMenuItem(value: 'en', child: Text('English')),
                       DropdownMenuItem(value: 'am', child: Text('አማርኛ')),
@@ -2135,7 +3162,7 @@ class _ShopShellState extends State<ShopShell> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
+              child: Text(tr('Cancel')),
             ),
             FilledButton(
               onPressed: db == null
@@ -2198,6 +3225,7 @@ class _ShopShellState extends State<ShopShell> {
                         Navigator.pop(ctx);
                         setState(() {});
                         _refreshAdmin();
+                        _registerPushToken();
                       } catch (e) {
                         if (ctx.mounted)
                           ScaffoldMessenger.of(ctx).showSnackBar(
@@ -2238,6 +3266,7 @@ class _ShopShellState extends State<ShopShell> {
   Future<List<Map<String, dynamic>>> fetchProducts({
     bool featured = false,
     String query = '',
+    String? category,
   }) async {
     if (db == null) return [];
     try {
@@ -2246,6 +3275,7 @@ class _ShopShellState extends State<ShopShell> {
           .select('id,name,price_birr,image_path,featured')
           .eq('active', true);
       if (featured) req = req.eq('featured', true);
+      if (category != null) req = req.eq('category_id', category);
       if (query.trim().isNotEmpty) req = req.ilike('name', '%${query.trim()}%');
       return await req.order('created_at', ascending: false).limit(40);
     } catch (_) {
@@ -2254,7 +3284,7 @@ class _ShopShellState extends State<ShopShell> {
   }
 
   Widget sectionTitle(String t) => Text(
-    t,
+    tr(t),
     style: const TextStyle(
       fontSize: 20,
       fontWeight: FontWeight.w800,
