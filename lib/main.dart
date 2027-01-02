@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +11,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'shop_strings.dart';
+import 'product_pricing.dart';
 
 const ruby = Color(0xffc61018);
 const ink = Color(0xff0e0605);
@@ -94,6 +96,15 @@ class _ShopShellState extends State<ShopShell> {
   int tab = 0;
   String language = 'en';
   String tr(String text) => shopTranslations[language]?[text] ?? text;
+  String localized(Map<String, dynamic> row, String field) {
+    final translated = language == 'en'
+        ? null
+        : row['${field}_$language'] as String?;
+    return translated != null && translated.trim().isNotEmpty
+        ? translated
+        : row[field] as String? ?? '';
+  }
+
   String? selectedCategory;
   String? selectedCategoryName;
   final cart = <String, int>{};
@@ -103,6 +114,9 @@ class _ShopShellState extends State<ShopShell> {
   final address = TextEditingController();
   bool isAdmin = false;
   int adminSection = 0;
+  String adminOrderQuery = '';
+  String adminOrderStatus = 'all';
+  String adminPaymentStatus = 'all';
   StreamSubscription<String>? tokenSubscription;
   StreamSubscription<RemoteMessage>? messageSubscription;
   StreamSubscription<RemoteMessage>? openedMessageSubscription;
@@ -446,10 +460,10 @@ class _ShopShellState extends State<ShopShell> {
             children: rows
                 .map(
                   (r) => ActionChip(
-                    label: Text('${r['name']}'),
+                    label: Text(localized(r, 'name')),
                     onPressed: () => setState(() {
                       selectedCategory = r['id'] as String;
-                      selectedCategoryName = r['name'] as String;
+                      selectedCategoryName = localized(r, 'name');
                       search.clear();
                       tab = 1;
                     }),
@@ -576,7 +590,7 @@ class _ShopShellState extends State<ShopShell> {
             Padding(
               padding: const EdgeInsets.fromLTRB(11, 9, 11, 0),
               child: Text(
-                p['name'] as String,
+                localized(p, 'name'),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.w600),
@@ -588,7 +602,9 @@ class _ShopShellState extends State<ShopShell> {
                 children: [
                   Expanded(
                     child: Text(
-                      '${p['price_birr']} birr',
+                      p['min_price'] != null && p['min_price'] != p['max_price']
+                          ? 'From ${p['min_price']} to ${p['max_price']} birr'
+                          : '${p['price_birr']} birr',
                       style: const TextStyle(
                         color: ruby,
                         fontWeight: FontWeight.bold,
@@ -616,61 +632,116 @@ class _ShopShellState extends State<ShopShell> {
 
   Future<void> _productDetails(Map<String, dynamic> product) async {
     Map<String, dynamic> details = product;
+    List<Map<String, dynamic>> variants = [];
     try {
-      if (db != null)
+      if (db != null) {
         details = await db!
             .from('products')
-            .select('id,name,description,price_birr,image_path')
+            .select(
+              'id,name,name_am,name_om,description,description_am,description_om,price_birr,image_path,bulk_prices',
+            )
             .eq('id', product['id'])
             .single();
+        variants = [
+          details,
+          ...await db!
+              .from('products')
+              .select(
+                'id,name,name_am,name_om,description,description_am,description_om,price_birr,image_path,bulk_prices,variant_label',
+              )
+              .eq('parent_product_id', product['id'])
+              .eq('active', true)
+              .order('variant_label'),
+        ];
+      }
     } catch (_) {}
     if (!mounted) return;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(details['name'] as String),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (details['image_path'] != null && db != null)
-                Image.network(
-                  db!.storage
-                      .from('product-images')
-                      .getPublicUrl(details['image_path'] as String),
-                  height: 220,
-                  fit: BoxFit.contain,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: Text(localized(details, 'name')),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (details['image_path'] != null && db != null)
+                  GestureDetector(
+                    onHorizontalDragEnd: (event) {
+                      if (variants.length < 2) return;
+                      final index = variants.indexWhere(
+                        (v) => v['id'] == details['id'],
+                      );
+                      final next =
+                          (index +
+                              ((event.primaryVelocity ?? 0) < 0 ? 1 : -1)) %
+                          variants.length;
+                      refresh(() => details = variants[next]);
+                    },
+                    child: Image.network(
+                      db!.storage
+                          .from('product-images')
+                          .getPublicUrl(details['image_path'] as String),
+                      height: 220,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                if (variants.length > 1)
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final variant in variants)
+                        ChoiceChip(
+                          label: Text(
+                            variant['variant_label'] as String? ?? 'Original',
+                          ),
+                          selected: variant['id'] == details['id'],
+                          onSelected: (_) => refresh(() => details = variant),
+                        ),
+                    ],
+                  ),
+                Text(
+                  '${details['price_birr']} birr',
+                  style: const TextStyle(
+                    color: ruby,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
-              Text(
-                '${details['price_birr']} birr',
-                style: const TextStyle(
-                  color: ruby,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(details['description'] as String? ?? ''),
-            ],
+                Text(localized(details, 'description')),
+                if ((details['bulk_prices'] as List? ?? []).isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Buy in bulk',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  for (final tier in details['bulk_prices'] as List)
+                    Text(
+                      '${tier['min_quantity']} or more · ${productUnitPrice(details['price_birr'] as int, [tier], tier['min_quantity'] as int)} birr each',
+                    ),
+                ],
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Close')),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                final id = details['id'] as String;
+                setState(() {
+                  cart[id] = (cart[id] ?? 0) + 1;
+                  cartProducts[id] = details;
+                });
+                Navigator.pop(ctx);
+              },
+              icon: const Icon(Icons.add_shopping_cart),
+              label: Text(tr('Add to cart')),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(tr('Close')),
-          ),
-          FilledButton.icon(
-            onPressed: () {
-              final id = details['id'] as String;
-              setState(() {
-                cart[id] = (cart[id] ?? 0) + 1;
-                cartProducts[id] = details;
-              });
-              Navigator.pop(ctx);
-            },
-            icon: const Icon(Icons.add_shopping_cart),
-            label: Text(tr('Add to cart')),
-          ),
-        ],
       ),
     );
   }
@@ -685,7 +756,13 @@ class _ShopShellState extends State<ShopShell> {
     final subtotal = cart.entries.fold<int>(
       0,
       (sum, e) =>
-          sum + ((cartProducts[e.key]?['price_birr'] as int? ?? 0) * e.value),
+          sum +
+          productUnitPrice(
+                cartProducts[e.key]?['price_birr'] as int? ?? 0,
+                cartProducts[e.key]?['bulk_prices'],
+                e.value,
+              ) *
+              e.value,
     );
     return ListView(
       padding: const EdgeInsets.all(18),
@@ -698,7 +775,10 @@ class _ShopShellState extends State<ShopShell> {
             color: const Color(0xfffff8ee),
             child: ListTile(
               title: Text(p['name'] as String),
-              subtitle: Text('${p['price_birr']} birr each'),
+              subtitle: Text(
+                '${productUnitPrice(p['price_birr'] as int, p['bulk_prices'], e.value)} birr each'
+                '${productUnitPrice(p['price_birr'] as int, p['bulk_prices'], e.value) < p['price_birr'] ? ' · Bulk saving ${((p['price_birr'] as int) - productUnitPrice(p['price_birr'] as int, p['bulk_prices'], e.value)) * e.value} birr' : ''}',
+              ),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -715,7 +795,9 @@ class _ShopShellState extends State<ShopShell> {
                   ),
                   Text('${e.value}'),
                   IconButton(
-                    onPressed: () => setState(() => cart[e.key] = e.value + 1),
+                    onPressed: e.value >= 99
+                        ? null
+                        : () => setState(() => cart[e.key] = e.value + 1),
                     icon: const Icon(Icons.add_circle_outline),
                   ),
                 ],
@@ -1175,6 +1257,26 @@ class _ShopShellState extends State<ShopShell> {
 
   Future<void> _orderDetails(Map<String, dynamic> order) async {
     final orderId = order['id'] as String;
+    List<Map<String, dynamic>> items;
+    try {
+      final details = await db!
+          .from('orders')
+          .select()
+          .eq('id', orderId)
+          .single();
+      order = details;
+      items = await db!
+          .from('order_items')
+          .select('name_snapshot,unit_price_birr,quantity')
+          .eq('order_id', orderId);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load order details: $error')),
+        );
+      }
+      return;
+    }
     final revisionNo = order['current_revision'] as int? ?? 0;
     Map<String, dynamic>? revision;
     if (revisionNo > 0) {
@@ -1201,7 +1303,32 @@ class _ShopShellState extends State<ShopShell> {
               children: [
                 Text('Order status: ${order['status']}'),
                 Text('Payment status: ${order['payment_state']}'),
-                Text('Current total: ${order['total_birr']} birr'),
+                const SizedBox(height: 12),
+                const Text(
+                  'Order receipt',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                for (final item in items)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Text(
+                      '${item['name_snapshot']} · ${item['quantity']} × ${item['unit_price_birr']} birr',
+                    ),
+                  ),
+                Text('Subtotal: ${order['subtotal_birr']} birr'),
+                Text('Delivery fee: ${order['delivery_fee_birr']} birr'),
+                Text(
+                  'Total: ${order['total_birr']} birr',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                if (order['deposit_required'] == true)
+                  Text(
+                    'Required deposit: ${order['deposit_amount_birr']} birr',
+                  ),
+                const SizedBox(height: 8),
+                Text(
+                  'Delivery: ${order['city']}, ${order['address_snapshot']}',
+                ),
                 if (revision != null) ...[
                   const SizedBox(height: 14),
                   const Text(
@@ -1581,6 +1708,266 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
+  static const socialNames = [
+    'Telegram',
+    'Instagram',
+    'Facebook',
+    'TikTok',
+    'WhatsApp',
+    'YouTube',
+    'Sell with Rafi',
+  ];
+
+  Future<Map<String, dynamic>> _loadSocialLinks() async {
+    if (db == null) return {};
+    final row = await db!
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'social_links')
+        .maybeSingle();
+    return Map<String, dynamic>.from(row?['value'] as Map? ?? {});
+  }
+
+  List<String> _socialOrder(Map<String, dynamic> links) {
+    final saved = (links['_order'] as List? ?? []).whereType<String>();
+    return [
+      ...saved.where(socialNames.contains),
+      ...socialNames,
+    ].toSet().toList();
+  }
+
+  Future<void> _contactLinks() async {
+    try {
+      final links = await _loadSocialLinks();
+      if (!mounted) return;
+      final hidden = (links['_hidden'] as List? ?? [])
+          .whereType<String>()
+          .toSet();
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Contact and social links'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (links.isEmpty)
+                  const Text(
+                    'Contact links will appear here when Rafi adds them.',
+                  ),
+                for (final name in _socialOrder(links))
+                  if (!hidden.contains(name) &&
+                      (links[name] as String? ?? '').isNotEmpty)
+                    ListTile(
+                      title: Text(name),
+                      trailing: const Icon(Icons.open_in_new),
+                      onTap: () async {
+                        final uri = Uri.tryParse(links[name] as String);
+                        if (uri != null && uri.scheme == 'https') {
+                          await launchUrl(
+                            uri,
+                            mode: LaunchMode.externalApplication,
+                          );
+                        }
+                      },
+                    ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Close')),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load contact links: $error')),
+        );
+    }
+  }
+
+  Future<void> _socialSettings() async {
+    try {
+      final links = await _loadSocialLinks();
+      if (!mounted) return;
+      final fields = {
+        for (final name in socialNames)
+          name: TextEditingController(text: links[name] as String? ?? ''),
+      };
+      final order = _socialOrder(links);
+      final hidden = (links['_hidden'] as List? ?? [])
+          .whereType<String>()
+          .toSet();
+      String? validation;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, refresh) => AlertDialog(
+            title: const Text('Social link settings'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < order.length; i++) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            order[i],
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: i == 0
+                              ? null
+                              : () => refresh(() {
+                                  final name = order.removeAt(i);
+                                  order.insert(i - 1, name);
+                                }),
+                          icon: const Icon(Icons.arrow_upward),
+                        ),
+                        IconButton(
+                          onPressed: i == order.length - 1
+                              ? null
+                              : () => refresh(() {
+                                  final name = order.removeAt(i);
+                                  order.insert(i + 1, name);
+                                }),
+                          icon: const Icon(Icons.arrow_downward),
+                        ),
+                      ],
+                    ),
+                    TextField(
+                      controller: fields[order[i]],
+                      keyboardType: TextInputType.url,
+                      decoration: const InputDecoration(labelText: 'Link'),
+                    ),
+                    SwitchListTile(
+                      title: const Text('Show link'),
+                      value: !hidden.contains(order[i]),
+                      onChanged: (visible) => refresh(() {
+                        if (visible) {
+                          hidden.remove(order[i]);
+                        } else {
+                          hidden.add(order[i]);
+                        }
+                      }),
+                    ),
+                  ],
+                  if (validation != null)
+                    Text(
+                      validation!,
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(tr('Cancel')),
+              ),
+              FilledButton(
+                onPressed: () async {
+                  final values = <String, dynamic>{
+                    '_order': order,
+                    '_hidden': hidden.toList(),
+                  };
+                  for (final entry in fields.entries) {
+                    final value = entry.value.text.trim();
+                    if (value.isEmpty) continue;
+                    final uri = Uri.tryParse(value);
+                    if (uri == null ||
+                        uri.scheme != 'https' ||
+                        uri.host.isEmpty) {
+                      refresh(
+                        () => validation =
+                            'Enter a full HTTPS link for ${entry.key}.',
+                      );
+                      return;
+                    }
+                    values[entry.key] = value;
+                  }
+                  try {
+                    await db!.from('app_settings').upsert({
+                      'key': 'social_links',
+                      'value': values,
+                      'updated_at': DateTime.now().toUtc().toIso8601String(),
+                    });
+                    if (ctx.mounted) Navigator.pop(ctx);
+                  } catch (error) {
+                    if (ctx.mounted)
+                      refresh(
+                        () => validation = 'Could not save links: $error',
+                      );
+                  }
+                },
+                child: Text(tr('Save')),
+              ),
+            ],
+          ),
+        ),
+      );
+      for (final controller in fields.values) {
+        controller.dispose();
+      }
+    } catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load settings: $error')),
+        );
+    }
+  }
+
+  Future<void> _editProfile(Map<String, dynamic> profile) async {
+    final name = TextEditingController(text: profile['name'] as String);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Edit profile'),
+        content: TextField(
+          controller: name,
+          decoration: const InputDecoration(labelText: 'Full name'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Back')),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final value = name.text.trim();
+              if (value.isEmpty) return;
+              try {
+                await db!.rpc(
+                  'update_my_profile',
+                  params: {
+                    'p_name': value,
+                    'p_language': profile['language'],
+                    'p_promo_opt_in': profile['promo_opt_in'],
+                  },
+                );
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (mounted) setState(() {});
+              } catch (error) {
+                if (mounted)
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Could not save profile: $error')),
+                  );
+              }
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    name.dispose();
+  }
+
   Widget account() => ListView(
     padding: const EdgeInsets.all(18),
     children: [
@@ -1618,6 +2005,11 @@ class _ShopShellState extends State<ShopShell> {
                   title: Text(profile['name'] as String),
                   subtitle: Text(
                     profile['phone_verified'] == true ? 'Phone verified' : 'Phone not verified · Rafi can confirm during the order call',
+                  ),
+                  trailing: IconButton(
+                    tooltip: 'Edit profile',
+                    icon: const Icon(Icons.edit_outlined),
+                    onPressed: () => _editProfile(profile),
                   ),
                 ),
                 if (telegramBotUrl.isNotEmpty &&
@@ -1688,6 +2080,11 @@ class _ShopShellState extends State<ShopShell> {
           label: Text(tr('Language')),
         ),
       ],
+      OutlinedButton.icon(
+        onPressed: _contactLinks,
+        icon: const Icon(Icons.contact_support_outlined),
+        label: const Text('Contact and social links'),
+      ),
       const SizedBox(height: 18),
       const ListTile(
         leading: Icon(Icons.notifications_outlined),
@@ -1781,247 +2178,341 @@ class _ShopShellState extends State<ShopShell> {
           'Orders unavailable',
           'Could not load orders. Check the connection and database policies.',
         );
-      final rows = snapshot.data ?? [];
-      return ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          sectionTitle('Orders'),
-          OutlinedButton.icon(
-            onPressed: _broadcasts,
-            icon: const Icon(Icons.campaign_outlined),
-            label: const Text('Promotional broadcasts'),
-          ),
-          OutlinedButton.icon(
-            onPressed: _salesReport,
-            icon: const Icon(Icons.bar_chart),
-            label: const Text('Sales report'),
-          ),
-          const SizedBox(height: 12),
-          if (rows.isEmpty)
-            infoCard('Admin orders', 'New customer orders will appear here.'),
-          ...rows.map(
-            (order) => Card(
-              color: const Color(0xfffff8ee),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Order #${order['order_number']} · ${order['total_birr']} birr',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+      return StatefulBuilder(
+        builder: (context, refresh) {
+          final rows = (snapshot.data ?? []).where((order) {
+            final query = adminOrderQuery.trim().toLowerCase().replaceFirst(
+              '#',
+              '',
+            );
+            return (query.isEmpty ||
+                    '${order['order_number']}'.contains(query)) &&
+                (adminOrderStatus == 'all' ||
+                    order['status'] == adminOrderStatus) &&
+                (adminPaymentStatus == 'all' ||
+                    order['payment_state'] == adminPaymentStatus);
+          }).toList();
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              sectionTitle('Orders'),
+              TextFormField(
+                initialValue: adminOrderQuery,
+                decoration: const InputDecoration(
+                  labelText: 'Search order number',
+                  prefixIcon: Icon(Icons.search),
+                ),
+                onChanged: (value) => refresh(() => adminOrderQuery = value),
+              ),
+              DropdownButtonFormField<String>(
+                initialValue: adminOrderStatus,
+                decoration: const InputDecoration(labelText: 'Order status'),
+                items: [
+                  for (final value in [
+                    'all',
+                    'pending',
+                    'confirmed',
+                    'out_for_delivery',
+                    'completed',
+                    'failed_delivery',
+                    'rejected',
+                    'cancelled',
+                  ])
+                    DropdownMenuItem(
+                      value: value,
+                      child: Text(value.replaceAll('_', ' ')),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Order: ${order['status']}  ·  Payment: ${order['payment_state']}',
+                ],
+                onChanged: (value) =>
+                    refresh(() => adminOrderStatus = value ?? 'all'),
+              ),
+              DropdownButtonFormField<String>(
+                initialValue: adminPaymentStatus,
+                decoration: const InputDecoration(labelText: 'Payment status'),
+                items: [
+                  for (final value in [
+                    'all',
+                    'not_required',
+                    'awaiting_payment',
+                    'submitted',
+                    'verified',
+                    'not_found',
+                    'refunded',
+                  ])
+                    DropdownMenuItem(
+                      value: value,
+                      child: Text(value.replaceAll('_', ' ')),
                     ),
-                    FutureBuilder<Map<String, dynamic>?>(
-                      future: db!
-                          .from('profiles')
-                          .select('name,phone,phone_verified')
-                          .eq('id', order['customer_id'])
-                          .maybeSingle(),
-                      builder: (context, customerSnapshot) {
-                        final customer = customerSnapshot.data;
-                        if (customer == null) return const SizedBox.shrink();
-                        return ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(customer['name'] as String),
-                          subtitle: Text(
-                            '${customer['phone']} · ${customer['phone_verified'] == true ? 'Verified' : 'Not verified'}',
-                          ),
-                          trailing: IconButton(
-                            tooltip: 'Call customer',
-                            onPressed: () => launchUrl(
-                              Uri(
-                                scheme: 'tel',
-                                path: customer['phone'] as String,
+                ],
+                onChanged: (value) =>
+                    refresh(() => adminPaymentStatus = value ?? 'all'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _broadcasts,
+                icon: const Icon(Icons.campaign_outlined),
+                label: const Text('Promotional broadcasts'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _salesReport,
+                icon: const Icon(Icons.bar_chart),
+                label: const Text('Sales report'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _socialSettings,
+                icon: const Icon(Icons.settings_outlined),
+                label: const Text('Social link settings'),
+              ),
+              const SizedBox(height: 12),
+              if (rows.isEmpty)
+                infoCard(
+                  'Admin orders',
+                  'New customer orders will appear here.',
+                ),
+              ...rows.map(
+                (order) => Card(
+                  color: const Color(0xfffff8ee),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Order #${order['order_number']} · ${order['total_birr']} birr',
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Order: ${order['status']}  ·  Payment: ${order['payment_state']}',
+                        ),
+                        FutureBuilder<Map<String, dynamic>?>(
+                          future: db!
+                              .from('profiles')
+                              .select('name,phone,phone_verified')
+                              .eq('id', order['customer_id'])
+                              .maybeSingle(),
+                          builder: (context, customerSnapshot) {
+                            final customer = customerSnapshot.data;
+                            if (customer == null)
+                              return const SizedBox.shrink();
+                            return ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(customer['name'] as String),
+                              subtitle: Text(
+                                '${customer['phone']} · ${customer['phone_verified'] == true ? 'Verified' : 'Not verified'}',
                               ),
-                            ),
-                            icon: const Icon(Icons.call_outlined, color: ruby),
-                          ),
-                        );
-                      },
-                    ),
-                    if (order['status'] == 'pending') ...[
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          FilledButton.tonal(
-                            onPressed: () => _adminAction(
-                              'admin_confirm_order',
-                              order['id'] as String,
-                            ),
-                            child: const Text('Confirm'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                _proposeOrderRevision(order['id'] as String),
-                            icon: const Icon(Icons.edit_note),
-                            label: const Text('Revise terms'),
-                          ),
-                          OutlinedButton(
-                            onPressed: () =>
-                                _rejectOrder(order['id'] as String),
-                            child: const Text('Reject'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                _recordCustomerCall(order['id'] as String),
-                            icon: const Icon(Icons.call_outlined),
-                            label: const Text('Record call'),
+                              trailing: IconButton(
+                                tooltip: 'Call customer',
+                                onPressed: () => launchUrl(
+                                  Uri(
+                                    scheme: 'tel',
+                                    path: customer['phone'] as String,
+                                  ),
+                                ),
+                                icon: const Icon(
+                                  Icons.call_outlined,
+                                  color: ruby,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                        if (order['status'] == 'pending') ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              FilledButton.tonal(
+                                onPressed: () => _adminAction(
+                                  'admin_confirm_order',
+                                  order['id'] as String,
+                                ),
+                                child: const Text('Confirm'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () => _proposeOrderRevision(
+                                  order['id'] as String,
+                                ),
+                                icon: const Icon(Icons.edit_note),
+                                label: const Text('Revise terms'),
+                              ),
+                              OutlinedButton(
+                                onPressed: () =>
+                                    _rejectOrder(order['id'] as String),
+                                child: const Text('Reject'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    _recordCustomerCall(order['id'] as String),
+                                icon: const Icon(Icons.call_outlined),
+                                label: const Text('Record call'),
+                              ),
+                            ],
                           ),
                         ],
-                      ),
-                    ],
-                    if (order['status'] == 'confirmed' ||
-                        order['status'] == 'out_for_delivery') ...[
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          if (order['status'] == 'confirmed')
-                            FilledButton.tonal(
-                              onPressed: () => _adminAction(
-                                'admin_update_order_status',
-                                order['id'] as String,
-                                nextStatus: 'out_for_delivery',
+                        if (order['status'] == 'confirmed' ||
+                            order['status'] == 'out_for_delivery') ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              if (order['status'] == 'confirmed')
+                                FilledButton.tonal(
+                                  onPressed: () => _adminAction(
+                                    'admin_update_order_status',
+                                    order['id'] as String,
+                                    nextStatus: 'out_for_delivery',
+                                  ),
+                                  child: const Text('Out for delivery'),
+                                ),
+                              if (order['status'] == 'out_for_delivery') ...[
+                                FilledButton.tonal(
+                                  onPressed: () => _adminAction(
+                                    'admin_update_order_status',
+                                    order['id'] as String,
+                                    nextStatus: 'completed',
+                                  ),
+                                  child: const Text('Complete'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: () => _adminStatusWithReason(
+                                    order['id'] as String,
+                                    'failed_delivery',
+                                  ),
+                                  child: const Text('Failed delivery'),
+                                ),
+                              ],
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    _recordCustomerCall(order['id'] as String),
+                                icon: const Icon(Icons.call_outlined),
+                                label: const Text('Record call'),
                               ),
-                              child: const Text('Out for delivery'),
-                            ),
-                          if (order['status'] == 'out_for_delivery') ...[
-                            FilledButton.tonal(
-                              onPressed: () => _adminAction(
-                                'admin_update_order_status',
-                                order['id'] as String,
-                                nextStatus: 'completed',
-                              ),
-                              child: const Text('Complete'),
-                            ),
-                            OutlinedButton(
-                              onPressed: () => _adminStatusWithReason(
-                                order['id'] as String,
-                                'failed_delivery',
-                              ),
-                              child: const Text('Failed delivery'),
-                            ),
-                          ],
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                _recordCustomerCall(order['id'] as String),
-                            icon: const Icon(Icons.call_outlined),
-                            label: const Text('Record call'),
+                            ],
                           ),
                         ],
-                      ),
-                    ],
-                  ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-          const SizedBox(height: 18),
-          sectionTitle('Deposit verification'),
-          FutureBuilder<List<Map<String, dynamic>>>(
-            future: db!
-                .from('payment_submissions')
-                .select('id,order_id,amount_birr,method,reference,submitted_at')
-                .eq('state', 'submitted')
-                .order('submitted_at'),
-            builder: (context, paymentSnapshot) {
-              if (paymentSnapshot.connectionState == ConnectionState.waiting)
-                return const LinearProgressIndicator();
-              if (paymentSnapshot.hasError)
-                return infoCard(
-                  'Payments unavailable',
-                  'Could not load payment submissions.',
-                );
-              final payments = paymentSnapshot.data ?? [];
-              if (payments.isEmpty)
-                return infoCard(
-                  'No deposits to verify',
-                  'Submitted references are not treated as verified payments.',
-                );
-              return Column(
-                children: payments
-                    .map(
-                      (p) => Card(
-                        color: const Color(0xfffff8ee),
-                        child: ListTile(
-                          title: Text(
-                            '${p['amount_birr']} birr · ${p['method']}',
-                          ),
-                          subtitle: Text(
-                            'Order ${p['order_id']}\nReference: ${p['reference'] ?? 'Not provided'}',
-                          ),
-                          isThreeLine: true,
-                          trailing: IconButton(
-                            tooltip: 'Verify with actual transaction time',
-                            onPressed: () => _verifyDeposit(p['id'] as String),
-                            icon: const Icon(
-                              Icons.verified_outlined,
-                              color: ruby,
+              const SizedBox(height: 18),
+              sectionTitle('Deposit verification'),
+              FutureBuilder<List<Map<String, dynamic>>>(
+                future: db!
+                    .from('payment_submissions')
+                    .select(
+                      'id,order_id,amount_birr,method,reference,submitted_at',
+                    )
+                    .eq('state', 'submitted')
+                    .order('submitted_at'),
+                builder: (context, paymentSnapshot) {
+                  if (paymentSnapshot.connectionState ==
+                      ConnectionState.waiting)
+                    return const LinearProgressIndicator();
+                  if (paymentSnapshot.hasError)
+                    return infoCard(
+                      'Payments unavailable',
+                      'Could not load payment submissions.',
+                    );
+                  final payments = paymentSnapshot.data ?? [];
+                  if (payments.isEmpty)
+                    return infoCard(
+                      'No deposits to verify',
+                      'Submitted references are not treated as verified payments.',
+                    );
+                  return Column(
+                    children: payments
+                        .map(
+                          (p) => Card(
+                            color: const Color(0xfffff8ee),
+                            child: ListTile(
+                              title: Text(
+                                '${p['amount_birr']} birr · ${p['method']}',
+                              ),
+                              subtitle: Text(
+                                'Order ${p['order_id']}\nReference: ${p['reference'] ?? 'Not provided'}',
+                              ),
+                              isThreeLine: true,
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (action) {
+                                  if (action == 'verify') {
+                                    _verifyDeposit(p['id'] as String);
+                                  } else {
+                                    _depositNotFound(p['id'] as String);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'verify',
+                                    child: Text('Verify payment'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'missing',
+                                    child: Text('Payment not found'),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                    )
-                    .toList(),
-              );
-            },
-          ),
-          const SizedBox(height: 18),
-          sectionTitle('Refunds'),
-          FutureBuilder<List<Map<String, dynamic>>>(
-            future: db!
-                .from('refunds')
-                .select('id,order_id,amount_birr,reason,status')
-                .inFilter('status', ['requested', 'approved'])
-                .order('created_at'),
-            builder: (context, refundSnapshot) {
-              if (refundSnapshot.connectionState == ConnectionState.waiting)
-                return const LinearProgressIndicator();
-              if (refundSnapshot.hasError)
-                return infoCard(
-                  'Refunds unavailable',
-                  'Could not load refund records.',
-                );
-              final refunds = refundSnapshot.data ?? [];
-              if (refunds.isEmpty)
-                return infoCard(
-                  'No refunds to process',
-                  'Paid is recorded only after an actual transfer.',
-                );
-              return Column(
-                children: refunds
-                    .map(
-                      (r) => Card(
-                        color: const Color(0xfffff8ee),
-                        child: ListTile(
-                          title: Text(
-                            '${r['amount_birr']} birr · ${r['status']}',
-                          ),
-                          subtitle: Text(
-                            'Order ${r['order_id']}\n${r['reason']}',
-                          ),
-                          isThreeLine: true,
-                          trailing: IconButton(
-                            tooltip: 'Record refund transfer',
-                            onPressed: () => _markRefundPaid(r['id'] as String),
-                            icon: const Icon(
-                              Icons.payments_outlined,
-                              color: ruby,
+                        )
+                        .toList(),
+                  );
+                },
+              ),
+              const SizedBox(height: 18),
+              sectionTitle('Refunds'),
+              FutureBuilder<List<Map<String, dynamic>>>(
+                future: db!
+                    .from('refunds')
+                    .select('id,order_id,amount_birr,reason,status')
+                    .inFilter('status', ['requested', 'approved'])
+                    .order('created_at'),
+                builder: (context, refundSnapshot) {
+                  if (refundSnapshot.connectionState == ConnectionState.waiting)
+                    return const LinearProgressIndicator();
+                  if (refundSnapshot.hasError)
+                    return infoCard(
+                      'Refunds unavailable',
+                      'Could not load refund records.',
+                    );
+                  final refunds = refundSnapshot.data ?? [];
+                  if (refunds.isEmpty)
+                    return infoCard(
+                      'No refunds to process',
+                      'Paid is recorded only after an actual transfer.',
+                    );
+                  return Column(
+                    children: refunds
+                        .map(
+                          (r) => Card(
+                            color: const Color(0xfffff8ee),
+                            child: ListTile(
+                              title: Text(
+                                '${r['amount_birr']} birr · ${r['status']}',
+                              ),
+                              subtitle: Text(
+                                'Order ${r['order_id']}\n${r['reason']}',
+                              ),
+                              isThreeLine: true,
+                              trailing: IconButton(
+                                tooltip: 'Record refund transfer',
+                                onPressed: () =>
+                                    _markRefundPaid(r['id'] as String),
+                                icon: const Icon(
+                                  Icons.payments_outlined,
+                                  color: ruby,
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                    )
-                    .toList(),
-              );
-            },
-          ),
-        ],
+                        )
+                        .toList(),
+                  );
+                },
+              ),
+            ],
+          );
+        },
       );
     },
   );
@@ -2029,7 +2520,7 @@ class _ShopShellState extends State<ShopShell> {
   Widget adminCategories() => FutureBuilder<List<Map<String, dynamic>>>(
     future: db!
         .from('categories')
-        .select('id,name,visible,sort_order')
+        .select('id,name,name_am,name_om,visible,sort_order')
         .order('sort_order'),
     builder: (context, snapshot) {
       if (snapshot.connectionState == ConnectionState.waiting)
@@ -2106,7 +2597,7 @@ class _ShopShellState extends State<ShopShell> {
     future: db!
         .from('products')
         .select(
-          'id,name,description,price_birr,active,category_id,image_path,featured',
+          'id,name,name_am,name_om,description,description_am,description_om,price_birr,active,category_id,image_path,featured,bulk_prices,parent_product_id,variant_label,own_stock_enabled,own_stock_qty',
         )
         .order('created_at', ascending: false),
     builder: (context, snapshot) {
@@ -2122,6 +2613,11 @@ class _ShopShellState extends State<ShopShell> {
             onPressed: () => _editProduct(),
             icon: const Icon(Icons.add),
             label: const Text('Add product'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => _bulkPricing(rows),
+            icon: const Icon(Icons.price_change_outlined),
+            label: const Text('Bulk pricing'),
           ),
           ...rows.map(
             (p) => Card(
@@ -2152,17 +2648,144 @@ class _ShopShellState extends State<ShopShell> {
     },
   );
 
+  Future<void> _bulkPricing(List<Map<String, dynamic>> products) async {
+    final selected = <String>{};
+    final percent = TextEditingController(text: '0');
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) {
+          final change = double.tryParse(percent.text) ?? 0;
+          final valid = change.isFinite && change >= -100 && change <= 1000;
+          return AlertDialog(
+            title: const Text('Bulk pricing'),
+            content: SizedBox(
+              width: 440,
+              height: 380,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: percent,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      signed: true,
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Price change (%)',
+                      hintText: 'Use a negative value to reduce prices',
+                    ),
+                    onChanged: (_) => refresh(() {}),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        for (final product in products)
+                          CheckboxListTile(
+                            value: selected.contains(product['id']),
+                            title: Text(product['name'] as String),
+                            subtitle: Text(
+                              '${product['price_birr']} → ${valid ? ((product['price_birr'] as int) * (1 + change / 100)).round() : '—'} birr',
+                            ),
+                            onChanged: (checked) => refresh(() {
+                              if (checked == true) {
+                                selected.add(product['id'] as String);
+                              } else {
+                                selected.remove(product['id']);
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(tr('Cancel')),
+              ),
+              FilledButton(
+                onPressed: !valid || selected.isEmpty
+                    ? null
+                    : () async {
+                        var updated = 0;
+                        try {
+                          for (final product in products.where(
+                            (p) => selected.contains(p['id']),
+                          )) {
+                            final price =
+                                ((product['price_birr'] as int) *
+                                        (1 + change / 100))
+                                    .round();
+                            await db!
+                                .from('products')
+                                .update({'price_birr': price})
+                                .eq('id', product['id']);
+                            updated++;
+                          }
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (mounted) setState(() {});
+                        } catch (error) {
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (mounted) {
+                            setState(() {});
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  'Updated $updated products before an error: $error',
+                                ),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                child: const Text('Apply selected prices'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    percent.dispose();
+  }
+
   Future<void> _editCategory({Map<String, dynamic>? existing}) async {
     final name = TextEditingController(
       text: existing == null ? '' : existing['name'] as String,
+    );
+    final am = TextEditingController(
+      text: existing?['name_am'] as String? ?? '',
+    );
+    final om = TextEditingController(
+      text: existing?['name_om'] as String? ?? '',
     );
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(existing == null ? 'Add category' : 'Edit category'),
-        content: TextField(
-          controller: name,
-          decoration: const InputDecoration(labelText: 'Category name'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: name,
+                decoration: const InputDecoration(labelText: 'Category name'),
+              ),
+              TextField(
+                controller: am,
+                decoration: const InputDecoration(
+                  labelText: 'Amharic name (optional)',
+                ),
+              ),
+              TextField(
+                controller: om,
+                decoration: const InputDecoration(
+                  labelText: 'Afaan Oromo name (optional)',
+                ),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -2176,12 +2799,18 @@ class _ShopShellState extends State<ShopShell> {
                 if (existing == null) {
                   await db!.from('categories').insert({
                     'name': name.text.trim(),
+                    'name_am': am.text.trim(),
+                    'name_om': om.text.trim(),
                     'sort_order': DateTime.now().millisecondsSinceEpoch,
                   });
                 } else {
                   await db!
                       .from('categories')
-                      .update({'name': name.text.trim()})
+                      .update({
+                        'name': name.text.trim(),
+                        'name_am': am.text.trim(),
+                        'name_om': om.text.trim(),
+                      })
                       .eq('id', existing['id']);
                 }
                 if (!ctx.mounted) return;
@@ -2199,6 +2828,9 @@ class _ShopShellState extends State<ShopShell> {
         ],
       ),
     );
+    name.dispose();
+    am.dispose();
+    om.dispose();
   }
 
   Future<void> _toggleCategory(Map<String, dynamic> category) async {
@@ -2256,9 +2888,213 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
-  Future<void> _editProduct({Map<String, dynamic>? existing}) async {
+  Future<void> _priceCalculator(
+    TextEditingController price,
+    VoidCallback refresh,
+  ) async {
+    final cost = TextEditingController();
+    final markup = TextEditingController(text: '20');
+    var percent = true;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) {
+          final base = double.tryParse(cost.text);
+          final rate = double.tryParse(markup.text);
+          final result =
+              base != null &&
+                  rate != null &&
+                  base.isFinite &&
+                  rate.isFinite &&
+                  base >= 0 &&
+                  rate >= 0
+              ? (percent ? base * (1 + rate / 100) : base + rate).round()
+              : null;
+          return AlertDialog(
+            title: const Text('Price calculator'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: cost,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Estimated cost in birr',
+                  ),
+                  onChanged: (_) => update(() {}),
+                ),
+                TextField(
+                  controller: markup,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: percent ? 'Markup (%)' : 'Markup in birr',
+                  ),
+                  onChanged: (_) => update(() {}),
+                ),
+                SwitchListTile(
+                  title: const Text('Percentage markup'),
+                  value: percent,
+                  onChanged: (value) => update(() => percent = value),
+                ),
+                Text(
+                  result == null
+                      ? 'Enter a cost and markup'
+                      : 'Suggested price: $result birr',
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(tr('Cancel')),
+              ),
+              FilledButton(
+                onPressed: result == null
+                    ? null
+                    : () {
+                        price.text = result.toString();
+                        Navigator.pop(ctx);
+                        refresh();
+                      },
+                child: const Text('Use price'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    cost.dispose();
+    markup.dispose();
+  }
+
+  Future<List<Map<String, dynamic>>?> _editBulkTiers(
+    List<Map<String, dynamic>> initial,
+  ) async {
+    final tiers = initial.map((e) => Map<String, dynamic>.from(e)).toList();
+    final quantity = TextEditingController();
+    final value = TextEditingController();
+    var mode = 'percent';
+    final result = await showDialog<List<Map<String, dynamic>>>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          title: const Text('Buy in bulk prices'),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final tier in tiers)
+                    ListTile(
+                      title: Text("${tier['min_quantity']} or more"),
+                      subtitle: Text(
+                        tier['mode'] == 'percent'
+                            ? "${tier['value']}% off"
+                            : "${tier['value']} birr each",
+                      ),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline),
+                        onPressed: () => refresh(() => tiers.remove(tier)),
+                      ),
+                    ),
+                  TextField(
+                    controller: quantity,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Minimum quantity',
+                    ),
+                  ),
+                  DropdownButtonFormField<String>(
+                    initialValue: mode,
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'percent',
+                        child: Text('Percent off'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'fixed',
+                        child: Text('Fixed unit price'),
+                      ),
+                    ],
+                    onChanged: (v) => refresh(() => mode = v ?? mode),
+                  ),
+                  TextField(
+                    controller: value,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'Discount % or price in birr',
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      final min = int.tryParse(quantity.text);
+                      final amount = double.tryParse(value.text);
+                      if (min == null ||
+                          min < 2 ||
+                          min > 99 ||
+                          amount == null ||
+                          !amount.isFinite ||
+                          amount < 0 ||
+                          (mode == 'percent' && amount > 100) ||
+                          (mode == 'fixed' &&
+                              amount != amount.roundToDouble()) ||
+                          tiers.any((t) => t['min_quantity'] == min))
+                        return;
+                      refresh(() {
+                        tiers.add({
+                          'min_quantity': min,
+                          'mode': mode,
+                          'value': mode == 'fixed' ? amount.toInt() : amount,
+                        });
+                        tiers.sort(
+                          (a, b) => (a['min_quantity'] as int).compareTo(
+                            b['min_quantity'] as int,
+                          ),
+                        );
+                        quantity.clear();
+                        value.clear();
+                      });
+                    },
+                    child: const Text('Add tier'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(tr('Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, tiers),
+              child: Text(tr('Save')),
+            ),
+          ],
+        ),
+      ),
+    );
+    quantity.dispose();
+    value.dispose();
+    return result;
+  }
+
+  Future<void> _editProduct({
+    Map<String, dynamic>? existing,
+    Map<String, dynamic>? parent,
+  }) async {
     final name = TextEditingController(
-      text: existing == null ? '' : existing['name'] as String,
+      text: existing == null
+          ? ''
+          : (existing['variant_label'] as String? ??
+                existing['name'] as String),
     );
     final price = TextEditingController(
       text: existing == null ? '' : existing['price_birr'].toString(),
@@ -2266,9 +3102,31 @@ class _ShopShellState extends State<ShopShell> {
     final description = TextEditingController(
       text: existing?['description'] as String? ?? '',
     );
+    final translations = {
+      for (final key in [
+        'name_am',
+        'name_om',
+        'description_am',
+        'description_om',
+      ])
+        key: TextEditingController(text: existing?[key] as String? ?? ''),
+    };
     XFile? image;
-    String? categoryId = existing?['category_id'] as String?;
+    String? categoryId =
+        (existing?['category_id'] ?? parent?['category_id']) as String?;
     bool featured = existing?['featured'] as bool? ?? false;
+    bool stockEnabled = existing?['own_stock_enabled'] as bool? ?? false;
+    final stock = TextEditingController(
+      text: '${existing?['own_stock_qty'] ?? 0}',
+    );
+    final parentId = parent?['id'] ?? existing?['parent_product_id'];
+    final parentName =
+        parent?['name'] as String? ??
+        (existing?['name'] as String? ?? '').split(' · ').first;
+    final variantLabel = parentId != null;
+    var bulkPrices = (existing?['bulk_prices'] as List? ?? [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
     final categories = await fetchCategories();
     if (!mounted) return;
     await showDialog<void>(
@@ -2282,17 +3140,37 @@ class _ShopShellState extends State<ShopShell> {
               children: [
                 TextField(
                   controller: name,
-                  decoration: const InputDecoration(labelText: 'Product name'),
+                  decoration: InputDecoration(
+                    labelText: variantLabel ? 'Variant name' : 'Product name',
+                  ),
                 ),
                 TextField(
                   controller: price,
                   keyboardType: TextInputType.number,
                   decoration: const InputDecoration(labelText: 'Price in birr'),
                 ),
+                TextButton.icon(
+                  onPressed: () =>
+                      _priceCalculator(price, () => refresh(() {})),
+                  icon: const Icon(Icons.calculate_outlined),
+                  label: const Text('Price calculator'),
+                ),
                 TextField(
                   controller: description,
                   decoration: const InputDecoration(labelText: 'Description'),
                 ),
+                for (final entry in translations.entries)
+                  TextField(
+                    controller: entry.value,
+                    decoration: InputDecoration(
+                      labelText: {
+                        'name_am': 'Amharic name (optional)',
+                        'name_om': 'Afaan Oromo name (optional)',
+                        'description_am': 'Amharic description (optional)',
+                        'description_om': 'Afaan Oromo description (optional)',
+                      }[entry.key],
+                    ),
+                  ),
                 DropdownButtonFormField<String>(
                   initialValue: categories.any((c) => c['id'] == categoryId)
                       ? categoryId
@@ -2312,6 +3190,37 @@ class _ShopShellState extends State<ShopShell> {
                   title: const Text('Feature on home'),
                   value: featured,
                   onChanged: (value) => refresh(() => featured = value),
+                ),
+                SwitchListTile(
+                  title: const Text('Track own stock'),
+                  value: stockEnabled,
+                  onChanged: (value) => refresh(() => stockEnabled = value),
+                ),
+                if (stockEnabled)
+                  TextField(
+                    controller: stock,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Own stock quantity',
+                    ),
+                  ),
+                if (existing != null && parentId == null)
+                  TextButton.icon(
+                    onPressed: () async {
+                      await _editProduct(parent: existing);
+                      if (ctx.mounted) refresh(() {});
+                    },
+                    icon: const Icon(Icons.add),
+                    label: const Text('Add colour or size variant'),
+                  ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final result = await _editBulkTiers(bulkPrices);
+                    if (ctx.mounted && result != null)
+                      refresh(() => bulkPrices = result);
+                  },
+                  icon: const Icon(Icons.sell_outlined),
+                  label: Text('Buy in bulk tiers (${bulkPrices.length})'),
                 ),
                 TextButton.icon(
                   onPressed: () async {
@@ -2340,15 +3249,28 @@ class _ShopShellState extends State<ShopShell> {
             FilledButton(
               onPressed: () async {
                 final amount = int.tryParse(price.text);
-                if (name.text.trim().isEmpty || amount == null || amount < 0)
+                final stockQty = int.tryParse(stock.text);
+                if (name.text.trim().isEmpty ||
+                    amount == null ||
+                    amount < 0 ||
+                    (stockEnabled && (stockQty == null || stockQty < 0)))
                   return;
                 try {
                   final fields = {
-                    'name': name.text.trim(),
+                    'name': variantLabel
+                        ? '$parentName · ${name.text.trim()}'
+                        : name.text.trim(),
+                    'parent_product_id': parentId,
+                    'variant_label': variantLabel ? name.text.trim() : null,
+                    'own_stock_enabled': stockEnabled,
+                    'own_stock_qty': stockEnabled ? stockQty : null,
                     'description': description.text.trim(),
+                    for (final entry in translations.entries)
+                      entry.key: entry.value.text.trim(),
                     'price_birr': amount,
                     'category_id': categoryId,
                     'featured': featured,
+                    'bulk_prices': bulkPrices,
                     if (image != null)
                       'image_path': await _uploadImage(
                         image!,
@@ -2380,6 +3302,10 @@ class _ShopShellState extends State<ShopShell> {
       ),
     );
     name.dispose();
+    for (final controller in translations.values) {
+      controller.dispose();
+    }
+    stock.dispose();
     price.dispose();
     description.dispose();
   }
@@ -2532,6 +3458,48 @@ class _ShopShellState extends State<ShopShell> {
             ),
           ),
           actions: [
+            TextButton.icon(
+              onPressed: () async {
+                try {
+                  final data = await report as Map<String, dynamic>;
+                  final rows = <List<String>>[
+                    ['Metric', 'Value'],
+                    for (final entry in data.entries)
+                      if (entry.value is num) [entry.key, '${entry.value}'],
+                    for (final key in [
+                      'top_items',
+                      'top_customers',
+                      'rejection_reasons',
+                    ])
+                      for (final row in (data[key] as List? ?? []))
+                        [
+                          key,
+                          '${row['name'] ?? row['reason'] ?? ''}',
+                          '${row['quantity'] ?? row['total_birr'] ?? row['count'] ?? 0}',
+                        ],
+                  ];
+                  final csv = rows
+                      .map(
+                        (row) => row
+                            .map((cell) => '"${cell.replaceAll('"', '""')}"')
+                            .join(','),
+                      )
+                      .join('\n');
+                  await Clipboard.setData(ClipboardData(text: csv));
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      const SnackBar(content: Text('Report copied as CSV.')),
+                    );
+                } catch (_) {
+                  if (ctx.mounted)
+                    ScaffoldMessenger.of(ctx).showSnackBar(
+                      const SnackBar(content: Text('Could not copy report.')),
+                    );
+                }
+              },
+              icon: const Icon(Icons.copy),
+              label: const Text('Copy CSV'),
+            ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: Text(tr('Close')),
@@ -2970,6 +3938,52 @@ class _ShopShellState extends State<ShopShell> {
     }
   }
 
+  Future<void> _depositNotFound(String paymentId) async {
+    final reason = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Payment not found'),
+        content: TextField(
+          controller: reason,
+          decoration: const InputDecoration(labelText: 'Reason'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(tr('Back')),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final note = reason.text.trim();
+              if (note.isEmpty) return;
+              Navigator.pop(ctx);
+              try {
+                await db!.rpc(
+                  'admin_verify_deposit',
+                  params: {
+                    'p_payment': paymentId,
+                    'p_transaction_time': null,
+                    'p_verified': false,
+                    'p_note': note,
+                  },
+                );
+                if (mounted) setState(() {});
+              } catch (error) {
+                if (mounted)
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Could not record payment: $error')),
+                  );
+              }
+            },
+            child: const Text('Record result'),
+          ),
+        ],
+      ),
+    );
+    reason.dispose();
+  }
+
   Future<void> _verifyDeposit(String paymentId) async {
     final transactionTime = TextEditingController();
     await showDialog<void>(
@@ -3255,7 +4269,7 @@ class _ShopShellState extends State<ShopShell> {
     try {
       return await db!
           .from('categories')
-          .select('id,name')
+          .select('id,name,name_am,name_om')
           .eq('visible', true)
           .order('sort_order');
     } catch (_) {
@@ -3272,12 +4286,37 @@ class _ShopShellState extends State<ShopShell> {
     try {
       var req = db!
           .from('products')
-          .select('id,name,price_birr,image_path,featured')
-          .eq('active', true);
+          .select(
+            'id,name,name_am,name_om,price_birr,image_path,featured,bulk_prices',
+          )
+          .eq('active', true)
+          .isFilter('parent_product_id', null);
       if (featured) req = req.eq('featured', true);
       if (category != null) req = req.eq('category_id', category);
       if (query.trim().isNotEmpty) req = req.ilike('name', '%${query.trim()}%');
-      return await req.order('created_at', ascending: false).limit(40);
+      final products = await req
+          .order('created_at', ascending: false)
+          .limit(40);
+      if (products.isEmpty) return products;
+      final variants = await db!
+          .from('products')
+          .select('parent_product_id,price_birr')
+          .eq('active', true)
+          .inFilter(
+            'parent_product_id',
+            products.map((p) => p['id'] as String).toList(),
+          );
+      for (final product in products) {
+        final prices = <int>[
+          product['price_birr'] as int,
+          for (final variant in variants)
+            if (variant['parent_product_id'] == product['id'])
+              variant['price_birr'] as int,
+        ]..sort();
+        product['min_price'] = prices.first;
+        product['max_price'] = prices.last;
+      }
+      return products;
     } catch (_) {
       return [];
     }
